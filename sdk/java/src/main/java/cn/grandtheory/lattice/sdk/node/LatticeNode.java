@@ -25,6 +25,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.slf4j.Logger;
@@ -80,12 +81,14 @@ public final class LatticeNode implements AutoCloseable {
     private final int maxBufferedEvents;
     private final ValidationMode validationMode;
     private final EventErrorHandler eventErrorHandler;
+    private final EventReplayHandler eventReplayHandler;
     private final ScheduledExecutorService scheduler;
     private final ExecutorService workers;
 
     private final Object stateLock = new Object();
     private final Object writeLock = new Object();
     private final Object eventLock = new Object();
+    private final Object replayLock = new Object();
     private final AtomicLong frameSequence = new AtomicLong();
 
     private volatile NodeState state = NodeState.DISCONNECTED;
@@ -106,6 +109,7 @@ public final class LatticeNode implements AutoCloseable {
     private final Map<String, Set<String>> streamEventIds = new HashMap<>();
     private final LinkedHashMap<PendingEventKey, StreamEvent> pendingEvents = new LinkedHashMap<>();
     private final Map<String, String> subscriptions = new ConcurrentHashMap<>();
+    private final Map<String, ReplayContext> activeReplays = new HashMap<>();
 
     private final Map<String, PendingInvoke> invokesByCorrelation = new ConcurrentHashMap<>();
     private final Map<String, Set<String>> correlationsByCommand = new ConcurrentHashMap<>();
@@ -128,6 +132,7 @@ public final class LatticeNode implements AutoCloseable {
         this.maxBufferedEvents = builder.maxBufferedEvents;
         this.validationMode = builder.validationMode;
         this.eventErrorHandler = builder.eventErrorHandler;
+        this.eventReplayHandler = builder.eventReplayHandler;
         this.scheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread thread = new Thread(runnable, "lattice-node-" + profile.agentId());
             thread.setDaemon(true);
@@ -190,6 +195,7 @@ public final class LatticeNode implements AutoCloseable {
             connectionId = null;
             epoch = 0;
         }
+        cancelAllReplays();
         failAllInvokes(new LatticeException("E_UNAVAILABLE", "node closed", true, 0, null, null));
         try {
             transport.close(1000, "CLIENT_CLOSE");
@@ -607,6 +613,7 @@ public final class LatticeNode implements AutoCloseable {
         }
         log.warn("lattice node stopped permanently agentId={} closeCode={} reason={}",
                 profile.agentId(), code, reason);
+        cancelAllReplays();
         failAllInvokes(fatalException(code, reason));
         try {
             transport.close(code, reason);
@@ -638,6 +645,7 @@ public final class LatticeNode implements AutoCloseable {
             epoch = 0;
             generation++;
             reconnectAttempt++;
+            cancelAllReplays();
             connectInternalLockedSchedule();
             shouldReconnect = true;
         }
@@ -783,6 +791,20 @@ public final class LatticeNode implements AutoCloseable {
             }
             sinceSeq = parsed;
         }
+        if (eventReplayHandler != null) {
+            SubscribeRequest request;
+            synchronized (stateLock) {
+                if (gen != generation || state != NodeState.ESTABLISHED
+                        || connectionId == null || closing) {
+                    return;
+                }
+                request = new SubscribeRequest(subscriptionId, streamId, sinceSeq,
+                        connectionId, epoch, frame);
+                subscriptions.put(subscriptionId, streamId);
+            }
+            startReplay(gen, request);
+            return;
+        }
         subscriptions.put(subscriptionId, streamId);
         List<StreamEvent> replay = new ArrayList<>();
         synchronized (eventLock) {
@@ -805,8 +827,89 @@ public final class LatticeNode implements AutoCloseable {
             return;
         }
         String subscriptionId = text(frame, "subscriptionId");
-        if (subscriptionId != null) {
+        if (subscriptionId == null) {
+            return;
+        }
+        synchronized (stateLock) {
+            if (gen != generation || state != NodeState.ESTABLISHED || closing) {
+                return;
+            }
             subscriptions.remove(subscriptionId);
+        }
+        cancelReplay(subscriptionId, gen);
+    }
+
+    private void startReplay(long gen, SubscribeRequest request) {
+        ReplayContext context = new ReplayContext(gen, request);
+        ReplayContext previous;
+        synchronized (replayLock) {
+            if (gen != generation || fatal || closing || state != NodeState.ESTABLISHED
+                    || connectionId == null
+                    || !connectionId.equals(request.connectionId())
+                    || epoch != request.epoch()) {
+                context.cancel();
+                return;
+            }
+            previous = activeReplays.put(request.subscriptionId(), context);
+        }
+        if (previous != null) {
+            previous.cancel();
+        }
+        try {
+            workers.execute(() -> runReplay(context));
+        } catch (RuntimeException rejected) {
+            synchronized (replayLock) {
+                activeReplays.remove(request.subscriptionId(), context);
+            }
+            context.cancel();
+            log.warn("event replay scheduling failed agentId={} streamId={} subscriptionId={}: {}",
+                    profile.agentId(), request.streamId(), request.subscriptionId(),
+                    rejected.getClass().getSimpleName());
+        }
+    }
+
+    private void runReplay(ReplayContext context) {
+        try {
+            if (!context.isCancelled()) {
+                eventReplayHandler.replay(context.request, context);
+            }
+        } catch (RuntimeException failure) {
+            log.warn("event replay handler failed agentId={} streamId={} subscriptionId={}: {}",
+                    profile.agentId(), context.request.streamId(),
+                    context.request.subscriptionId(), failure.getClass().getSimpleName());
+        } finally {
+            context.cancel();
+            synchronized (replayLock) {
+                activeReplays.remove(context.request.subscriptionId(), context);
+            }
+        }
+    }
+
+    private void cancelReplay(String subscriptionId, long expectedGen) {
+        ReplayContext context;
+        synchronized (replayLock) {
+            ReplayContext existing = activeReplays.get(subscriptionId);
+            if (existing == null || existing.gen != expectedGen) {
+                return;
+            }
+            context = activeReplays.remove(subscriptionId);
+        }
+        if (context != null) {
+            context.cancel();
+        }
+    }
+
+    private void cancelAllReplays() {
+        List<ReplayContext> contexts;
+        synchronized (replayLock) {
+            if (activeReplays.isEmpty()) {
+                return;
+            }
+            contexts = new ArrayList<>(activeReplays.values());
+            activeReplays.clear();
+        }
+        for (ReplayContext context : contexts) {
+            context.cancel();
         }
     }
 
@@ -978,6 +1081,7 @@ public final class LatticeNode implements AutoCloseable {
                 reply = CommandReply.failure("E_INTERNAL", "command handler failed");
             }
         }
+        Runnable afterResult = reply.afterResult();
         Map<String, Object> result = resultFrame(conn, ep, request, reply);
         if (!frameFits(result, RELAY_HEADROOM_BYTES)) {
             log.warn("command result exceeds frame limit agentId={} commandId={}",
@@ -986,6 +1090,14 @@ public final class LatticeNode implements AutoCloseable {
                     CommandReply.failure("E_VALIDATION", "command result exceeds max frame size"));
         }
         sendSessionFrame(gen, conn, ep, result);
+        if (afterResult != null) {
+            try {
+                afterResult.run();
+            } catch (RuntimeException failure) {
+                log.warn("command afterResult failed agentId={} commandId={}: {}",
+                        profile.agentId(), request.commandId(), failure.getClass().getSimpleName());
+            }
+        }
     }
 
     private static Map<String, Object> resultFrame(String conn, long ep,
@@ -1630,6 +1742,62 @@ public final class LatticeNode implements AutoCloseable {
         }
     }
 
+    private final class ReplayContext implements EventReplaySink {
+        private final long gen;
+        private final SubscribeRequest request;
+        private final AtomicBoolean cancelled = new AtomicBoolean();
+        private long lastSequence;
+
+        private ReplayContext(long gen, SubscribeRequest request) {
+            this.gen = gen;
+            this.request = request;
+            this.lastSequence = request.sinceSeq();
+        }
+
+        private void cancel() {
+            cancelled.set(true);
+        }
+
+        @Override
+        public boolean isCancelled() {
+            if (cancelled.get() || closing || gen != generation
+                    || state != NodeState.ESTABLISHED) {
+                return true;
+            }
+            String conn = connectionId;
+            return conn == null || !conn.equals(request.connectionId())
+                    || epoch != request.epoch();
+        }
+
+        @Override
+        public synchronized boolean send(StreamEvent event) {
+            if (isCancelled()) {
+                return false;
+            }
+            if (event == null) {
+                throw new IllegalArgumentException("event must not be null");
+            }
+            if (!request.streamId().equals(event.streamId())) {
+                throw new IllegalArgumentException(
+                        "event streamId must match subscription streamId");
+            }
+            if (event.sequence() <= lastSequence) {
+                throw new IllegalArgumentException(
+                        "event sequence must be greater than sinceSeq and increase within replay");
+            }
+            Map<String, Object> frame = eventFrame(event, request.connectionId(), request.epoch());
+            ensureFrameFits(frame, "event frame");
+            if (isCancelled()) {
+                return false;
+            }
+            if (!sendSessionFrame(gen, request.connectionId(), request.epoch(), frame)) {
+                return false;
+            }
+            lastSequence = event.sequence();
+            return true;
+        }
+    }
+
     private final class Listener implements WebSocketTransport.Listener {
         private final long gen;
 
@@ -1703,6 +1871,7 @@ public final class LatticeNode implements AutoCloseable {
         private int maxBufferedEvents = DEFAULT_MAX_BUFFERED_EVENTS;
         private ValidationMode validationMode = ValidationMode.PROTOCOL;
         private EventErrorHandler eventErrorHandler;
+        private EventReplayHandler eventReplayHandler;
 
         private Builder() {
         }
@@ -1813,6 +1982,16 @@ public final class LatticeNode implements AutoCloseable {
 
         public Builder eventErrorHandler(EventErrorHandler eventErrorHandler) {
             this.eventErrorHandler = eventErrorHandler;
+            return this;
+        }
+
+        /**
+         * Configures application-managed replay for Gateway {@code subscribe} frames.
+         * When set, the default in-memory buffer replay is replaced; pass {@code null}
+         * to restore it.
+         */
+        public Builder eventReplayHandler(EventReplayHandler eventReplayHandler) {
+            this.eventReplayHandler = eventReplayHandler;
             return this;
         }
 
