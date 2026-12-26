@@ -1,0 +1,1429 @@
+package cn.grandtheory.lattice.sdk.node;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
+
+import java.net.URI;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+
+import cn.grandtheory.lattice.sdk.LatticeException;
+import cn.grandtheory.lattice.sdk.auth.CredentialProvider;
+import cn.grandtheory.lattice.sdk.internal.JsonSupport;
+import cn.grandtheory.lattice.sdk.model.AgentProfile;
+import cn.grandtheory.lattice.sdk.model.CommandOptions;
+import cn.grandtheory.lattice.sdk.model.CommandOutcome;
+import cn.grandtheory.lattice.sdk.model.OperationDescriptor;
+import cn.grandtheory.lattice.sdk.validation.LatticeValidator;
+import cn.grandtheory.lattice.sdk.validation.ValidationMode;
+
+@Timeout(10)
+class LatticeNodeTest {
+
+    private LatticeNode node;
+
+    @AfterEach
+    void tearDown() {
+        if (node != null) {
+            node.close();
+        }
+    }
+
+    @Test
+    void connectsSendsHelloAndHandlesHeartbeat() {
+        FakeTransport transport = new FakeTransport();
+        AtomicInteger heartbeats = new AtomicInteger();
+        transport.onSend = sent -> {
+            switch (sent.type()) {
+                case "hello" -> replyHelloAck(transport, sent, 15, 60);
+                case "heartbeat" -> {
+                    heartbeats.incrementAndGet();
+                    Map<String, Object> request = sent.frame();
+                    transport.push(transport.connections.get(sent.connectionIndex()),
+                            JsonSupport.write(mapOf(
+                                    "v", 1,
+                                    "type", "heartbeat.ack",
+                                    "connectionId", request.get("connectionId"),
+                                    "epoch", request.get("epoch"),
+                                    "serverTime", "2026-01-01T00:00:15Z")));
+                }
+                default -> {
+                }
+            }
+        };
+        node = baseBuilder(transport)
+                .profile(AgentProfile.builder("agent-1", "worker")
+                        .runtimeRef("runtime-1")
+                        .displayName("Agent One")
+                        .description("test worker")
+                        .instructions("do work")
+                        .capabilitySummary(Map.of("ops", List.of("echo")))
+                        .metadata(Map.of("region", "local"))
+                        .build())
+                .build();
+        node.start();
+
+        awaitUntil("node established", node::isEstablished);
+        assertThat(node.state()).isEqualTo(NodeState.ESTABLISHED);
+        assertThat(node.connectionId()).isEqualTo("conn-1");
+        assertThat(node.epoch()).isEqualTo(1L);
+        assertThat(transport.connections).hasSize(1);
+        assertThat(transport.connections.get(0).uri)
+                .isEqualTo(URI.create("ws://127.0.0.1:8080/ws/agent-gateway"));
+        assertThat(transport.connections.get(0).bearerToken).isEqualTo("node-secret-token");
+
+        Map<String, Object> hello = transport.sentOfType("hello").get(0).frame();
+        assertThat(hello)
+                .containsEntry("v", 1)
+                .containsEntry("type", "hello")
+                .containsEntry("agentId", "agent-1")
+                .containsEntry("agentType", "worker")
+                .containsEntry("runtimeRef", "runtime-1")
+                .containsEntry("displayName", "Agent One")
+                .containsEntry("description", "test worker")
+                .containsEntry("instructions", "do work")
+                .containsEntry("protocolVersion", "v1")
+                .containsEntry("catalogVersion", "v1")
+                .containsEntry("capabilitySummary", Map.of("ops", List.of("echo")))
+                .containsEntry("capabilities", Map.of("ops", List.of("echo")))
+                .containsEntry("metadata", Map.of("region", "local"));
+        assertThat(JsonSupport.write(hello)).doesNotContain("node-secret-token");
+
+        awaitUntil("heartbeat sent", () -> heartbeats.get() >= 1);
+        Map<String, Object> heartbeat = transport.sentOfType("heartbeat").get(0).frame();
+        assertThat(heartbeat)
+                .containsEntry("v", 1)
+                .containsEntry("connectionId", "conn-1")
+                .containsEntry("epoch", 1);
+        assertThat(node.isEstablished()).isTrue();
+    }
+
+    @Test
+    void answersCatalogRequestWithOperations() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        AtomicReference<CatalogRequest> captured = new AtomicReference<>();
+        node = baseBuilder(transport)
+                .catalogHandler(request -> {
+                    captured.set(request);
+                    return List.of(OperationDescriptor.builder("echo")
+                            .description("Echo text")
+                            .inputSchema(Map.of("type", "object"))
+                            .outputSchema(Map.of("type", "object"))
+                            .sideEffect("READ")
+                            .requiredActions(List.of("echo"))
+                            .idempotent(true)
+                            .timeoutMs(1000L)
+                            .errors(List.of("E_VALIDATION"))
+                            .build());
+                })
+                .build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "catalog.request",
+                "requestId", "req-1",
+                "sourceRef", "caller-api",
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        awaitUntil("catalog response", () -> transport.countOfType("catalog.response") == 1);
+
+        assertThat(captured.get()).isNotNull();
+        assertThat(captured.get().requestId()).isEqualTo("req-1");
+        assertThat(captured.get().sourceRef()).isEqualTo("caller-api");
+
+        Map<String, Object> response = transport.sentOfType("catalog.response").get(0).frame();
+        assertThat(response)
+                .containsEntry("v", 1)
+                .containsEntry("requestId", "req-1")
+                .containsEntry("connectionId", "conn-1")
+                .containsEntry("epoch", 1);
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> operations = (List<Map<String, Object>>) response.get("operations");
+        assertThat(operations).hasSize(1);
+        assertThat(operations.get(0))
+                .containsEntry("name", "echo")
+                .containsEntry("description", "Echo text")
+                .containsEntry("sideEffect", "READ")
+                .containsEntry("idempotent", true)
+                .containsEntry("timeoutMs", 1000)
+                .containsEntry("requiredActions", List.of("echo"))
+                .containsEntry("inputSchema", Map.of("type", "object"));
+    }
+
+    @Test
+    void acknowledgesCommandThenSendsResult() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        List<NodeCommandRequest> handled = new ArrayList<>();
+        node = baseBuilder(transport)
+                .commandHandler(request -> {
+                    handled.add(request);
+                    if ("fail".equals(request.operation())) {
+                        return CommandReply.failure("E_DENIED", "not allowed", false);
+                    }
+                    return CommandReply.success(Map.of("echo", request.args().get("text")));
+                })
+                .build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        String deadline = Instant.parse("2026-01-01T00:05:00Z").toString();
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "command",
+                "commandId", "cmd-1",
+                "correlationId", "corr-1",
+                "idempotencyKey", "idem-1",
+                "sourceRef", "caller-api",
+                "sourceAgentId", "agent-src",
+                "targetAgentId", "agent-1",
+                "operation", "echo",
+                "args", Map.of("text", "hello"),
+                "headers", Map.of("trace", "t-1"),
+                "deadlineAt", deadline,
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "command",
+                "commandId", "cmd-2",
+                "correlationId", "corr-2",
+                "targetAgentId", "agent-1",
+                "operation", "fail",
+                "args", Map.of(),
+                "headers", Map.of(),
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        awaitUntil("two results", () -> transport.countOfType("result") == 2);
+
+        assertThat(handled).hasSize(2);
+        NodeCommandRequest first = handled.get(0);
+        assertThat(first.commandId()).isEqualTo("cmd-1");
+        assertThat(first.correlationId()).isEqualTo("corr-1");
+        assertThat(first.idempotencyKey()).isEqualTo("idem-1");
+        assertThat(first.sourceRef()).isEqualTo("caller-api");
+        assertThat(first.sourceAgentId()).isEqualTo("agent-src");
+        assertThat(first.targetAgentId()).isEqualTo("agent-1");
+        assertThat(first.operation()).isEqualTo("echo");
+        assertThat(first.args()).containsEntry("text", "hello");
+        assertThat(first.headers()).containsEntry("trace", "t-1");
+        assertThat(first.deadlineAt()).isEqualTo(Instant.parse(deadline));
+
+        List<FakeTransport.Sent> all = transport.sent;
+        int ackIndex = indexOfType(all, "ack", "cmd-1");
+        int resultIndex = indexOfType(all, "result", "cmd-1");
+        assertThat(ackIndex).isGreaterThanOrEqualTo(0);
+        assertThat(resultIndex).isGreaterThan(ackIndex);
+
+        Map<String, Object> ack = all.get(ackIndex).frame();
+        assertThat(ack)
+                .containsEntry("v", 1)
+                .containsEntry("commandId", "cmd-1")
+                .containsEntry("accepted", true)
+                .containsEntry("connectionId", "conn-1")
+                .containsEntry("epoch", 1);
+
+        Map<String, Object> result = all.get(resultIndex).frame();
+        assertThat(result)
+                .containsEntry("v", 1)
+                .containsEntry("commandId", "cmd-1")
+                .containsEntry("correlationId", "corr-1")
+                .containsEntry("result", Map.of("echo", "hello"))
+                .containsEntry("connectionId", "conn-1")
+                .containsEntry("epoch", 1);
+        assertThat(result).doesNotContainKey("error");
+
+        int failIndex = indexOfType(all, "result", "cmd-2");
+        Map<String, Object> failed = all.get(failIndex).frame();
+        assertThat(failed.get("error")).isEqualTo(Map.of(
+                "code", "E_DENIED", "message", "not allowed", "retryable", false));
+        assertThat(failed.get("result")).isEqualTo(Map.of("error", Map.of(
+                "code", "E_DENIED", "message", "not allowed", "retryable", false)));
+    }
+
+    @Test
+    void rejectsStaleOrInvalidCommandFramesWithErrors() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        node = baseBuilder(transport).commandHandler(request -> CommandReply.success()).build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "command",
+                "commandId", "stale-1",
+                "targetAgentId", "agent-1",
+                "operation", "echo",
+                "args", Map.of(),
+                "headers", Map.of(),
+                "connectionId", "conn-old",
+                "epoch", 99)));
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "command",
+                "commandId", "invalid-1",
+                "targetAgentId", "agent-1",
+                "args", Map.of(),
+                "headers", Map.of(),
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        awaitUntil("one error and one rejected ack",
+                () -> transport.countOfType("error") == 1 && transport.countOfType("ack") == 1);
+
+        Map<String, Object> error = transport.sentOfType("error").get(0).frame();
+        assertThat(error)
+                .containsEntry("code", "E_CONFLICT")
+                .containsEntry("commandId", "stale-1");
+        Map<String, Object> rejectedAck = transport.sentOfType("ack").get(0).frame();
+        assertThat(rejectedAck)
+                .containsEntry("v", 1)
+                .containsEntry("type", "ack")
+                .containsEntry("commandId", "invalid-1")
+                .containsEntry("accepted", false)
+                .containsEntry("connectionId", "conn-1")
+                .containsEntry("epoch", 1);
+        assertThat(transport.countOfType("result")).isZero();
+    }
+
+    @Test
+    void replaysBufferedEventsOnSubscribe() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        node = baseBuilder(transport).build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        node.publish(StreamEvent.of("e1", "s1", 1, Map.of("n", 1)));
+        node.publish(StreamEvent.of("e2", "s1", 2, Map.of("n", 2)));
+        node.publish(StreamEvent.of("e3", "s2", 1, Map.of("n", 3)));
+        awaitUntil("three events sent", () -> transport.countOfType("event") == 3);
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "subscribe",
+                "subscriptionId", "sub-1",
+                "streamId", "s1",
+                "sinceSeq", 1,
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        awaitUntil("replay sent", () -> transport.countOfType("event") == 4);
+
+        List<FakeTransport.Sent> events = transport.sentOfType("event");
+        Map<String, Object> replay = events.get(3).frame();
+        assertThat(replay)
+                .containsEntry("eventId", "e2")
+                .containsEntry("streamId", "s1")
+                .containsEntry("sequence", 2)
+                .containsEntry("payload", Map.of("n", 2))
+                .containsEntry("connectionId", "conn-1")
+                .containsEntry("epoch", 1);
+
+        assertThatThrownBy(() -> node.publish(StreamEvent.of("e4", "s1", 2, Map.of())))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("sequence");
+    }
+
+    @Test
+    void resendsUnackedEventsAfterReconnectButDropsAckedOnes() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        node = baseBuilder(transport).build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        node.publish(StreamEvent.of("e1", "s1", 1, Map.of("v", "a")));
+        awaitUntil("first event", () -> transport.countOfType("event") == 1);
+
+        transport.connections.get(0).listener.onClose(1013, "gateway_restart");
+        awaitUntil("reconnected", () -> transport.connections.size() == 2
+                && node.isEstablished() && node.epoch() == 2L);
+        awaitUntil("event resent", () -> transport.countOfType("event") == 2);
+
+        List<FakeTransport.Sent> events = transport.sentOfType("event");
+        assertThat(events.get(1).frame())
+                .containsEntry("eventId", "e1")
+                .containsEntry("streamId", "s1")
+                .containsEntry("sequence", 1)
+                .containsEntry("connectionId", "conn-2")
+                .containsEntry("epoch", 2);
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "event_ack",
+                "eventId", "e1",
+                "streamId", "s1",
+                "sequence", 1,
+                "connectionId", "conn-2",
+                "epoch", 2)));
+        transport.connections.get(1).listener.onClose(1013, "gateway_restart_again");
+        awaitUntil("third connection", () -> transport.connections.size() == 3
+                && node.isEstablished() && node.epoch() == 3L);
+        sleep(150);
+        assertThat(transport.countOfType("event")).isEqualTo(2);
+    }
+
+    @Test
+    void reconnectsAfterStaleHeartbeatFramesAndHeartbeatTimeout() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 20, 70);
+        node = baseBuilder(transport).build();
+        node.start();
+        awaitUntil("first connection", () -> transport.connections.size() == 1
+                && node.isEstablished());
+        awaitUntil("heartbeat sent", () -> transport.countOfType("heartbeat") >= 1);
+        awaitUntil("reconnected after heartbeat timeout", () -> transport.connections.size() >= 2);
+
+        assertThat(transport.sentOfType("heartbeat")).isNotEmpty();
+        assertThat(node.state()).isIn(NodeState.DISCONNECTED, NodeState.CONNECTING,
+                NodeState.HANDSHAKE, NodeState.ESTABLISHED);
+    }
+
+    @Test
+    void reconnectsAfterHandshakeTimeout() {
+        FakeTransport transport = new FakeTransport();
+        node = baseBuilder(transport)
+                .handshakeTimeout(Duration.ofMillis(60))
+                .build();
+        node.start();
+        awaitUntil("first connection", () -> transport.connections.size() == 1);
+        awaitUntil("second hello after handshake timeout",
+                () -> transport.countOfType("hello") >= 2);
+        assertThat(transport.connections.size()).isGreaterThanOrEqualTo(2);
+    }
+
+    @Test
+    void fatalCloseStopsReconnecting() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        node = baseBuilder(transport).build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        transport.latest().listener.onClose(4401, "credential_revoked");
+        assertThat(node.state()).isEqualTo(NodeState.STOPPED);
+        node.start();
+        sleep(150);
+        assertThat(transport.connections).hasSize(1);
+        assertThat(transport.countOfType("hello")).isEqualTo(1);
+    }
+
+    @Test
+    void invokeSendsCommandRequestAndCompletesFromResult() {
+        FakeTransport transport = new FakeTransport();
+        AtomicReference<Map<String, Object>> captured = new AtomicReference<>();
+        transport.onSend = sent -> {
+            if ("hello".equals(sent.type())) {
+                replyHelloAck(transport, sent, 60_000, 180_000);
+                return;
+            }
+            if ("command.request".equals(sent.type())) {
+                Map<String, Object> request = sent.frame();
+                captured.set(request);
+                String conn = (String) request.get("connectionId");
+                long epoch = ((Number) request.get("epoch")).longValue();
+                String correlationId = (String) request.get("correlationId");
+                FakeTransport.Connection connection = transport.connections.get(sent.connectionIndex());
+                transport.push(connection, JsonSupport.write(mapOf(
+                        "v", 1,
+                        "type", "command.accepted",
+                        "commandId", "cmd-9",
+                        "correlationId", correlationId,
+                        "status", "ACCEPTED",
+                        "connectionId", conn,
+                        "epoch", epoch)));
+                transport.push(connection, JsonSupport.write(mapOf(
+                        "v", 1,
+                        "type", "command.result",
+                        "commandId", "cmd-9",
+                        "correlationId", correlationId,
+                        "result", Map.of("value", 2),
+                        "connectionId", conn,
+                        "epoch", epoch)));
+            }
+        };
+        node = baseBuilder(transport).build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        CommandOptions options = CommandOptions.builder()
+                .idempotencyKey("idem-7")
+                .correlationId("corr-7")
+                .headers(Map.of("trace", "t7"))
+                .deadlineAt(Instant.parse("2026-01-01T01:00:00Z"))
+                .build();
+        CommandOutcome outcome = node.invoke("agent-2", "echo", Map.of("text", "hi"), options)
+                .orTimeout(2, TimeUnit.SECONDS).join();
+
+        assertThat(outcome.succeeded()).isTrue();
+        assertThat(outcome.failed()).isFalse();
+        assertThat(outcome.commandId()).isEqualTo("cmd-9");
+        assertThat(outcome.correlationId()).isEqualTo("corr-7");
+        assertThat(outcome.status()).isEqualTo("SUCCEEDED");
+        assertThat(outcome.result()).containsEntry("value", 2);
+
+        Map<String, Object> request = captured.get();
+        assertThat(request)
+                .containsEntry("v", 1)
+                .containsEntry("type", "command.request")
+                .containsEntry("connectionId", "conn-1")
+                .containsEntry("epoch", 1)
+                .containsEntry("correlationId", "corr-7")
+                .containsEntry("targetAgentId", "agent-2")
+                .containsEntry("operation", "echo")
+                .containsEntry("args", Map.of("text", "hi"))
+                .containsEntry("headers", Map.of("trace", "t7"))
+                .containsEntry("idempotencyKey", "idem-7")
+                .containsEntry("deadlineAt", "2026-01-01T01:00:00Z");
+    }
+
+    @Test
+    void invokeFailsOnRejectedCommand() {
+        FakeTransport transport = new FakeTransport();
+        transport.onSend = sent -> {
+            if ("hello".equals(sent.type())) {
+                replyHelloAck(transport, sent, 60_000, 180_000);
+            } else if ("command.request".equals(sent.type())) {
+                Map<String, Object> request = sent.frame();
+                transport.push(transport.connections.get(sent.connectionIndex()),
+                        JsonSupport.write(mapOf(
+                                "v", 1,
+                                "type", "command.accepted",
+                                "correlationId", request.get("correlationId"),
+                                "status", "REJECTED",
+                                "error", Map.of("code", "E_FORBIDDEN",
+                                        "message", "not allowed", "retryable", false),
+                                "connectionId", request.get("connectionId"),
+                                "epoch", request.get("epoch"))));
+            }
+        };
+        node = baseBuilder(transport).build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        Future<CommandOutcome> future = node.invoke("agent-2", "echo", Map.of());
+        Throwable thrown = catchThrowable(() -> future.get(2, TimeUnit.SECONDS));
+        assertThat(thrown).isInstanceOf(ExecutionException.class);
+        LatticeException cause = (LatticeException) thrown.getCause();
+        assertThat(cause.code()).isEqualTo("E_FORBIDDEN");
+        assertThat(cause.retryable()).isFalse();
+    }
+
+    @Test
+    void invokeFailsOnTimeoutDisconnectAndWhenDisconnected() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        transport.onSend = sent -> {
+            if ("hello".equals(sent.type())) {
+                replyHelloAck(transport, sent, 60_000, 180_000);
+            } else if ("command.request".equals(sent.type())) {
+                Map<String, Object> request = sent.frame();
+                transport.push(transport.connections.get(sent.connectionIndex()),
+                        JsonSupport.write(mapOf(
+                                "v", 1,
+                                "type", "command.accepted",
+                                "commandId", "cmd-hang",
+                                "correlationId", request.get("correlationId"),
+                                "status", "ACCEPTED",
+                                "connectionId", request.get("connectionId"),
+                                "epoch", request.get("epoch"))));
+            }
+        };
+        node = baseBuilder(transport)
+                .invokeTimeout(Duration.ofMillis(100))
+                .build();
+
+        Future<CommandOutcome> beforeStart = node.invoke("agent-2", "echo", Map.of());
+        Throwable notConnected = catchThrowable(() -> beforeStart.get(1, TimeUnit.SECONDS));
+        assertThat(((LatticeException) ((ExecutionException) notConnected).getCause()).code())
+                .isEqualTo("E_UNAVAILABLE");
+
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        Future<CommandOutcome> timedOut = node.invoke("agent-2", "echo", Map.of());
+        Throwable timeout = catchThrowable(() -> timedOut.get(2, TimeUnit.SECONDS));
+        assertThat(((LatticeException) ((ExecutionException) timeout).getCause()).code())
+                .isEqualTo("E_UNKNOWN");
+
+        Future<CommandOutcome> disconnected = node.invoke(
+                "agent-2", "echo", Map.of(), CommandOptions.builder().correlationId("corr-d").build());
+        transport.latest().listener.onClose(1013, "restart");
+        Throwable disconnect = catchThrowable(() -> disconnected.get(2, TimeUnit.SECONDS));
+        LatticeException disconnectCause = (LatticeException) ((ExecutionException) disconnect).getCause();
+        assertThat(disconnectCause.code()).isEqualTo("E_UNAVAILABLE");
+        assertThat(disconnectCause.retryable()).isTrue();
+    }
+
+    @Test
+    void validatesCatalogBeforeResponding() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        node = baseBuilder(transport)
+                .catalogHandler(request -> {
+                    String sourceRef = request.sourceRef();
+                    if (sourceRef == null) {
+                        return List.of(OperationDescriptor.builder("ping").build());
+                    }
+                    return switch (sourceRef) {
+                        case "dup" -> List.of(
+                                OperationDescriptor.builder("echo").build(),
+                                OperationDescriptor.builder("echo").build());
+                        case "null" -> null;
+                        case "handler-fails" -> {
+                            throw new IllegalStateException("boom");
+                        }
+                        default -> List.of(OperationDescriptor.builder("ping").build());
+                    };
+                })
+                .build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        for (String sourceRef : List.of("dup", "null", "handler-fails", "minimal")) {
+            transport.pushLatest(JsonSupport.write(mapOf(
+                    "v", 1,
+                    "type", "catalog.request",
+                    "requestId", "req-" + sourceRef,
+                    "sourceRef", sourceRef,
+                    "connectionId", "conn-1",
+                    "epoch", 1)));
+        }
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "catalog.request",
+                "requestId", "req-null-source",
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        awaitUntil("five catalog responses", () -> transport.countOfType("catalog.response") == 5);
+
+        Map<String, Map<String, Object>> responses = new LinkedHashMap<>();
+        for (FakeTransport.Sent sent : transport.sentOfType("catalog.response")) {
+            responses.put((String) sent.frame().get("requestId"), sent.frame());
+        }
+        Map<String, Object> duplicate = responses.get("req-dup");
+        assertThat(duplicate.get("operations")).isEqualTo(List.of());
+        assertThat(duplicate.get("error"))
+                .asInstanceOf(org.assertj.core.api.InstanceOfAssertFactories.MAP)
+                .containsEntry("code", "E_VALIDATION");
+        assertThat(((Map<?, ?>) duplicate.get("error")).get("message").toString())
+                .contains("duplicate operation name: echo");
+
+        Map<String, Object> nullOperations = responses.get("req-null");
+        assertThat(nullOperations.get("operations")).isEqualTo(List.of());
+        assertThat(((Map<?, ?>) nullOperations.get("error")).get("code"))
+                .isEqualTo("E_VALIDATION");
+        assertThat(((Map<?, ?>) nullOperations.get("error")).get("message").toString())
+                .contains("must not be null");
+
+        Map<String, Object> handlerFailed = responses.get("req-handler-fails");
+        assertThat(((Map<?, ?>) handlerFailed.get("error")).get("code"))
+                .isEqualTo("E_UNAVAILABLE");
+
+        Map<String, Object> minimal = responses.get("req-minimal");
+        assertThat(minimal).doesNotContainKey("error");
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> operations = (List<Map<String, Object>>) minimal.get("operations");
+        assertThat(operations).hasSize(1);
+        assertThat(operations.get(0))
+                .containsEntry("name", "ping")
+                .containsEntry("version", "v1")
+                .containsEntry("description", "")
+                .containsEntry("inputSchema", Map.of());
+
+        Map<String, Object> nullSource = responses.get("req-null-source");
+        assertThat(nullSource).doesNotContainKey("error");
+        assertThat((List<?>) nullSource.get("operations")).hasSize(1);
+    }
+
+    @Test
+    void strictModeValidatesProfileAndCatalogCompleteness() {
+        FakeTransport profileTransport = new FakeTransport();
+        assertThatThrownBy(() -> baseBuilder(profileTransport)
+                .profile(AgentProfile.builder("agent-1", "worker").build())
+                .validationMode(ValidationMode.STRICT)
+                .build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("description is required")
+                .hasMessageContaining("instructions is required");
+
+        AgentProfile completeProfile = AgentProfile.builder("agent-1", "worker")
+                .description("line one")
+                .instructions("detailed instructions")
+                .build();
+        assertThat(LatticeValidator.profileIssues(completeProfile, ValidationMode.PROTOCOL))
+                .isEmpty();
+        assertThat(LatticeValidator.profileIssues(completeProfile, ValidationMode.STRICT))
+                .isEmpty();
+
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        OperationDescriptor complete = OperationDescriptor.builder("echo")
+                .description("Echo text")
+                .inputSchema(Map.of("type", "object"))
+                .outputSchema(Map.of("type", "object"))
+                .sideEffect("READ")
+                .timeoutMs(1000L)
+                .build();
+        node = baseBuilder(transport)
+                .profile(completeProfile)
+                .validationMode(ValidationMode.STRICT)
+                .catalogHandler(request -> "good".equals(request.sourceRef())
+                        ? List.of(complete)
+                        : List.of(OperationDescriptor.builder("echo").build()))
+                .build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "catalog.request",
+                "requestId", "req-bad",
+                "sourceRef", "bad",
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "catalog.request",
+                "requestId", "req-good",
+                "sourceRef", "good",
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        awaitUntil("two catalog responses", () -> transport.countOfType("catalog.response") == 2);
+
+        Map<String, Map<String, Object>> responses = new LinkedHashMap<>();
+        for (FakeTransport.Sent sent : transport.sentOfType("catalog.response")) {
+            responses.put((String) sent.frame().get("requestId"), sent.frame());
+        }
+        Map<String, Object> bad = responses.get("req-bad");
+        assertThat(bad.get("operations")).isEqualTo(List.of());
+        Map<?, ?> badError = (Map<?, ?>) bad.get("error");
+        assertThat(badError.get("code")).isEqualTo("E_VALIDATION");
+        String message = badError.get("message").toString();
+        assertThat(message)
+                .contains("description is required")
+                .contains("inputSchema is required")
+                .contains("outputSchema is required")
+                .contains("sideEffect is required")
+                .contains("timeoutMs is required");
+
+        Map<String, Object> good = responses.get("req-good");
+        assertThat(good).doesNotContainKey("error");
+        assertThat((List<?>) good.get("operations")).hasSize(1);
+    }
+
+    @Test
+    void builderValidatesGatewayUrlAndRequiredFields() {
+        LatticeNode.Builder builder = LatticeNode.builder();
+        assertThatThrownBy(() -> builder.gatewayUrl("ws://example.com/ws"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("wss");
+        assertThatThrownBy(() -> builder.gatewayUrl("https://example.com"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> builder.gatewayUrl("wss://example.com/ws?token=1"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("query");
+        assertThatThrownBy(() -> builder.gatewayUrl("ws://127.example.com/ws"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("wss");
+
+        LatticeNode.Builder withDefaults = LatticeNode.builder()
+                .gatewayUrl("wss://example.com")
+                .credential(CredentialProvider.staticToken("secret"))
+                .profile(AgentProfile.builder("agent-1").build());
+        node = withDefaults.build();
+        assertThat(node.gatewayUrl()).isEqualTo(URI.create("wss://example.com/ws/agent-gateway"));
+
+        assertThatThrownBy(() -> LatticeNode.builder().gatewayUrl("ws://localhost:8080").build())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("credential");
+        assertThatThrownBy(() -> LatticeNode.builder()
+                .gatewayUrl("ws://localhost:8080")
+                .credential(CredentialProvider.staticToken("secret"))
+                .build())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("profile");
+    }
+
+    @Test
+    void handshakeFatalErrorStopsReconnecting() {
+        FakeTransport transport = new FakeTransport();
+        transport.onSend = sent -> {
+            if ("hello".equals(sent.type())) {
+                FakeTransport.Connection connection = transport.connections.get(sent.connectionIndex());
+                transport.push(connection, JsonSupport.write(mapOf(
+                        "v", 1, "type", "error", "code", "E_UNAUTHORIZED", "message", "denied")));
+                connection.listener.onClose(4401, "UNAUTHORIZED");
+            }
+        };
+        node = baseBuilder(transport).build();
+        node.start();
+        awaitUntil("node stopped after unauthorized hello", () -> node.state() == NodeState.STOPPED);
+        sleep(120);
+        assertThat(transport.connections).hasSize(1);
+        node.start();
+        sleep(80);
+        assertThat(transport.connections).hasSize(1);
+
+        FakeTransport unsupportedTransport = new FakeTransport();
+        unsupportedTransport.onSend = sent -> {
+            if ("hello".equals(sent.type())) {
+                unsupportedTransport.push(
+                        unsupportedTransport.connections.get(sent.connectionIndex()),
+                        JsonSupport.write(mapOf(
+                                "v", 1, "type", "error", "code", "E_UNSUPPORTED",
+                                "message", "unsupported protocol")));
+            }
+        };
+        try (LatticeNode unsupported = baseBuilder(unsupportedTransport).build()) {
+            unsupported.start();
+            awaitUntil("node stopped after unsupported hello",
+                    () -> unsupported.state() == NodeState.STOPPED);
+            sleep(120);
+            assertThat(unsupportedTransport.connections).hasSize(1);
+        }
+    }
+
+    @Test
+    void minimalProfileHelloOmitsUnsetOptionalMaps() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        node = baseBuilder(transport)
+                .profile(AgentProfile.builder("agent-1", "worker").build())
+                .build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+        Map<String, Object> hello = transport.sentOfType("hello").get(0).frame();
+        assertThat(hello).doesNotContainKeys(
+                "description", "instructions", "capabilitySummary", "capabilities", "metadata");
+
+        FakeTransport explicitTransport = new FakeTransport();
+        autoHello(explicitTransport, 60_000, 180_000);
+        try (LatticeNode explicit = baseBuilder(explicitTransport)
+                .profile(AgentProfile.builder("agent-2", "worker")
+                        .capabilitySummary(Map.of())
+                        .metadata(Map.of())
+                        .build())
+                .build()) {
+            explicit.start();
+            awaitUntil("explicit node established", explicit::isEstablished);
+            Map<String, Object> explicitHello = explicitTransport.sentOfType("hello").get(0).frame();
+            assertThat(explicitHello)
+                    .containsEntry("capabilitySummary", Map.of())
+                    .containsEntry("capabilities", Map.of())
+                    .containsEntry("metadata", Map.of());
+        }
+    }
+
+    @Test
+    void trimsInvokeCorrelationAndMapsNestedErrorPayloadAsSuccess() {
+        FakeTransport transport = new FakeTransport();
+        AtomicReference<Map<String, Object>> captured = new AtomicReference<>();
+        transport.onSend = sent -> {
+            if ("hello".equals(sent.type())) {
+                replyHelloAck(transport, sent, 60_000, 180_000);
+            } else if ("command.request".equals(sent.type())) {
+                Map<String, Object> request = sent.frame();
+                captured.set(request);
+                transport.push(transport.connections.get(sent.connectionIndex()),
+                        JsonSupport.write(mapOf(
+                                "v", 1,
+                                "type", "command.result",
+                                "commandId", "cmd-nested",
+                                "correlationId", request.get("correlationId"),
+                                "result", Map.of("error", Map.of(
+                                        "code", "E_SOFT_WARN", "message", "business warning")),
+                                "connectionId", request.get("connectionId"),
+                                "epoch", request.get("epoch"))));
+            }
+        };
+        node = baseBuilder(transport).build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        CommandOutcome outcome = node.invoke("agent-2", " echo ", Map.of(),
+                        CommandOptions.builder()
+                                .correlationId(" corr-trim ")
+                                .idempotencyKey(" idem-trim ")
+                                .build())
+                .orTimeout(2, TimeUnit.SECONDS).join();
+
+        assertThat(captured.get())
+                .containsEntry("operation", "echo")
+                .containsEntry("correlationId", "corr-trim")
+                .containsEntry("idempotencyKey", "idem-trim");
+        assertThat(outcome.succeeded()).isTrue();
+        assertThat(outcome.failed()).isFalse();
+        assertThat(outcome.status()).isEqualTo("SUCCEEDED");
+        assertThat(outcome.errorCode()).isNull();
+        assertThat(outcome.result().get("error"))
+                .isEqualTo(Map.of("code", "E_SOFT_WARN", "message", "business warning"));
+    }
+
+    @Test
+    void errorFramesOnlyFailInvokeForCommandRequestFrames() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        node = baseBuilder(transport).build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        CompletableFuture<CommandOutcome> first = node.invoke("agent-2", "echo", Map.of(),
+                CommandOptions.builder().correlationId("corr-a").build());
+        awaitUntil("first command sent", () -> transport.countOfType("command.request") == 1);
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "error",
+                "code", "E_CONFLICT",
+                "message", "event rejected",
+                "frameType", "event",
+                "correlationId", "corr-a",
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        sleep(60);
+        assertThat(first).isNotDone();
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "command.result",
+                "commandId", "cmd-a",
+                "correlationId", "corr-a",
+                "result", Map.of("ok", true),
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        assertThat(first.orTimeout(2, TimeUnit.SECONDS).join().succeeded()).isTrue();
+
+        CompletableFuture<CommandOutcome> second = node.invoke("agent-2", "echo", Map.of(),
+                CommandOptions.builder().correlationId("corr-b").build());
+        awaitUntil("second command sent", () -> transport.countOfType("command.request") == 2);
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "error",
+                "code", "E_CONFLICT",
+                "message", "stale command",
+                "frameType", "command.request",
+                "correlationId", "corr-b",
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        Throwable thrown = catchThrowable(() -> second.get(2, TimeUnit.SECONDS));
+        assertThat(thrown).isInstanceOf(ExecutionException.class);
+        assertThat(((LatticeException) thrown.getCause()).code()).isEqualTo("E_CONFLICT");
+    }
+
+    @Test
+    void oversizedFramesFailExplicitly() {
+        FakeTransport profileTransport = new FakeTransport();
+        assertThatThrownBy(() -> baseBuilder(profileTransport)
+                .profile(AgentProfile.builder("agent-1")
+                        .metadata(Map.of("blob", "x".repeat(300_000)))
+                        .build())
+                .build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("hello frame exceeds");
+
+        FakeTransport eventTransport = new FakeTransport();
+        autoHello(eventTransport, 60_000, 180_000);
+        try (LatticeNode eventNode = baseBuilder(eventTransport).build()) {
+            eventNode.start();
+            awaitUntil("event node established", eventNode::isEstablished);
+            assertThatThrownBy(() -> eventNode.publish(StreamEvent.of(
+                    "big", "s1", 1, Map.of("blob", "x".repeat(300_000)))))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("event frame exceeds");
+            eventNode.publish(StreamEvent.of("small", "s1", 1, Map.of("ok", true)));
+            awaitUntil("small event sent", () -> eventTransport.countOfType("event") == 1);
+        }
+
+        FakeTransport catalogTransport = new FakeTransport();
+        autoHello(catalogTransport, 60_000, 180_000);
+        node = baseBuilder(catalogTransport)
+                .catalogHandler(request -> List.of(OperationDescriptor.builder("huge")
+                        .inputSchema(Map.of("type", "object", "blob", "x".repeat(300_000)))
+                        .build()))
+                .build();
+        node.start();
+        awaitUntil("catalog node established", node::isEstablished);
+        catalogTransport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "catalog.request",
+                "requestId", "req-huge",
+                "sourceRef", "caller",
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        awaitUntil("oversized catalog response", () -> catalogTransport.countOfType("catalog.response") == 1);
+        Map<String, Object> response = catalogTransport.sentOfType("catalog.response").get(0).frame();
+        assertThat(response.get("operations")).isEqualTo(List.of());
+        Map<?, ?> error = (Map<?, ?>) response.get("error");
+        assertThat(error.get("code")).isEqualTo("E_VALIDATION");
+        assertThat(error.get("message").toString()).contains("catalog response exceeds");
+    }
+
+    @Test
+    void closeDuringCredentialLookupDoesNotConnect() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CredentialProvider provider = () -> {
+            entered.countDown();
+            try {
+                release.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            return "node-secret-token";
+        };
+        node = baseBuilder(transport).credential(provider).build();
+        Thread starter = Thread.ofVirtual().start(node::start);
+        assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+        node.close();
+        release.countDown();
+        starter.join(2000);
+        sleep(100);
+        assertThat(transport.connections).isEmpty();
+    }
+
+    @Test
+    void duplicateEventIdAfterAckIsRejected() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        node = baseBuilder(transport).build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        node.publish(StreamEvent.of("e1", "s1", 1, Map.of("n", 1)));
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "event_ack",
+                "eventId", "e1",
+                "streamId", "s1",
+                "sequence", 1,
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        assertThatThrownBy(() -> node.publish(StreamEvent.of("e1", "s1", 2, Map.of("n", 2))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("duplicate eventId");
+        node.publish(StreamEvent.of("e2", "s1", 2, Map.of("n", 3)));
+        awaitUntil("two events sent", () -> transport.countOfType("event") == 2);
+    }
+
+    @Test
+    void fatalCloseMapsPendingInvokeErrorCodes() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        node = baseBuilder(transport).build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+        Future<CommandOutcome> pending = node.invoke("agent-2", "echo", Map.of());
+        transport.latest().listener.onClose(4409, "SUPERSEDED");
+        Throwable superseded = catchThrowable(() -> pending.get(2, TimeUnit.SECONDS));
+        LatticeException supersededCause =
+                (LatticeException) ((ExecutionException) superseded).getCause();
+        assertThat(supersededCause.code()).isEqualTo("E_UNAVAILABLE");
+        assertThat(supersededCause.retryable()).isTrue();
+
+        FakeTransport unsupportedTransport = new FakeTransport();
+        autoHello(unsupportedTransport, 60_000, 180_000);
+        try (LatticeNode unsupported = baseBuilder(unsupportedTransport).build()) {
+            unsupported.start();
+            awaitUntil("unsupported node established", unsupported::isEstablished);
+            Future<CommandOutcome> other = unsupported.invoke("agent-2", "echo", Map.of());
+            unsupportedTransport.latest().listener.onClose(4400, "UNSUPPORTED_PROTOCOL");
+            Throwable thrown = catchThrowable(() -> other.get(2, TimeUnit.SECONDS));
+            assertThat(((LatticeException) ((ExecutionException) thrown).getCause()).code())
+                    .isEqualTo("E_UNSUPPORTED");
+        }
+    }
+
+    @Test
+    void pendingEventsAreScopedPerStream() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        node = baseBuilder(transport)
+                .maxBufferedEvents(1)
+                .build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        node.publish(StreamEvent.of("e1", "s1", 1, Map.of("n", 1)));
+        awaitUntil("first event sent", () -> transport.countOfType("event") == 1);
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "event_ack", "eventId", "e1", "streamId", "s1",
+                "sequence", 1, "connectionId", "conn-1", "epoch", 1)));
+
+        node.publish(StreamEvent.of("e1", "s2", 1, Map.of("n", 2)));
+        awaitUntil("second event sent", () -> transport.countOfType("event") == 2);
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "event_ack", "eventId", "e1", "streamId", "s1",
+                "sequence", 1, "connectionId", "conn-1", "epoch", 1)));
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "event_ack", "eventId", "e1",
+                "sequence", 1, "connectionId", "conn-1", "epoch", 1)));
+        node.publish(StreamEvent.of("e2", "s1", 2, Map.of("n", 3)));
+        awaitUntil("third event sent", () -> transport.countOfType("event") == 3);
+
+        transport.connections.get(0).listener.onClose(1013, "restart");
+        awaitUntil("reconnected", () -> transport.connections.size() == 2
+                && node.isEstablished() && node.epoch() == 2L);
+        awaitUntil("unacked events resent", () -> transport.countOfType("event") == 5);
+
+        List<String> resent = transport.sentOfType("event").subList(3, 5).stream()
+                .map(sent -> sent.frame().get("streamId") + "/" + sent.frame().get("eventId"))
+                .toList();
+        assertThat(resent).containsExactly("s2/e1", "s1/e2");
+    }
+
+    @Test
+    void invokePreflightRejectsOversizeWithoutRetryableFailure() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        node = baseBuilder(transport).build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        Future<CommandOutcome> future = node.invoke(
+                "agent-2", "echo", Map.of("blob", "x".repeat(300_000)));
+        Throwable thrown = catchThrowable(() -> future.get(1, TimeUnit.SECONDS));
+        assertThat(thrown).isInstanceOf(ExecutionException.class);
+        assertThat(thrown.getCause())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("command.request frame exceeds");
+        assertThat(transport.countOfType("command.request")).isZero();
+
+        FakeTransport offlineTransport = new FakeTransport();
+        try (LatticeNode offline = baseBuilder(offlineTransport).build()) {
+            Future<CommandOutcome> offlineFuture = offline.invoke(
+                    "agent-2", "echo", Map.of("blob", "x".repeat(300_000)));
+            Throwable offlineThrown = catchThrowable(() -> offlineFuture.get(1, TimeUnit.SECONDS));
+            assertThat(offlineThrown.getCause())
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("command.request frame exceeds");
+        }
+    }
+
+    @Test
+    void resultBeforeAcceptedCompletesPendingWhenAcceptedArrives() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        node = baseBuilder(transport).build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        CompletableFuture<CommandOutcome> future = node.invoke("agent-2", "echo", Map.of(),
+                CommandOptions.builder()
+                        .correlationId("corr-retry")
+                        .idempotencyKey("idem-r")
+                        .build());
+        awaitUntil("command sent", () -> transport.countOfType("command.request") == 1);
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "command.result",
+                "commandId", "cmd-original",
+                "correlationId", "corr-original",
+                "result", Map.of("ok", true),
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        sleep(50);
+        assertThat(future).isNotDone();
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "command.accepted",
+                "commandId", "cmd-original",
+                "correlationId", "corr-retry",
+                "status", "ACCEPTED",
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        CommandOutcome outcome = future.get(2, TimeUnit.SECONDS);
+        assertThat(outcome.succeeded()).isTrue();
+        assertThat(outcome.commandId()).isEqualTo("cmd-original");
+        assertThat(outcome.correlationId()).isEqualTo("corr-retry");
+        assertThat(outcome.result()).containsEntry("ok", true);
+    }
+
+    @Test
+    void aggregatedResultCompletesAllMatchedInvokes() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        node = baseBuilder(transport).build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        CompletableFuture<CommandOutcome> first = node.invoke("agent-2", "a", Map.of(),
+                CommandOptions.builder().correlationId("corr-1").build());
+        CompletableFuture<CommandOutcome> second = node.invoke("agent-2", "b", Map.of(),
+                CommandOptions.builder().correlationId("corr-2").build());
+        awaitUntil("two commands sent", () -> transport.countOfType("command.request") == 2);
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "command.accepted", "commandId", "cmd-1",
+                "correlationId", "corr-1", "status", "ACCEPTED",
+                "connectionId", "conn-1", "epoch", 1)));
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "command.accepted", "commandId", "cmd-2",
+                "correlationId", "corr-2", "status", "ACCEPTED",
+                "connectionId", "conn-1", "epoch", 1)));
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "command.result",
+                "commandIds", List.of("cmd-1", "cmd-2"),
+                "result", Map.of("both", true),
+                "connectionId", "conn-1", "epoch", 1)));
+
+        CommandOutcome firstOutcome = first.get(2, TimeUnit.SECONDS);
+        CommandOutcome secondOutcome = second.get(2, TimeUnit.SECONDS);
+        assertThat(firstOutcome.succeeded()).isTrue();
+        assertThat(firstOutcome.commandId()).isEqualTo("cmd-1");
+        assertThat(firstOutcome.result()).containsEntry("both", true);
+        assertThat(secondOutcome.succeeded()).isTrue();
+        assertThat(secondOutcome.commandId()).isEqualTo("cmd-2");
+        assertThat(secondOutcome.result()).containsEntry("both", true);
+    }
+
+    @Test
+    void acceptedThenResultThenSecondAcceptedCompletesBoth() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        node = baseBuilder(transport).build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        CompletableFuture<CommandOutcome> first = node.invoke("agent-2", "echo", Map.of(),
+                CommandOptions.builder().correlationId("corr-a").idempotencyKey("idem-y").build());
+        CompletableFuture<CommandOutcome> second = node.invoke("agent-2", "echo", Map.of(),
+                CommandOptions.builder().correlationId("corr-b").idempotencyKey("idem-y").build());
+        awaitUntil("two commands sent", () -> transport.countOfType("command.request") == 2);
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "command.accepted", "commandId", "cmd-late",
+                "correlationId", "corr-a", "status", "ACCEPTED",
+                "connectionId", "conn-1", "epoch", 1)));
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "command.result", "commandId", "cmd-late",
+                "correlationId", "corr-a", "result", Map.of("ok", true),
+                "connectionId", "conn-1", "epoch", 1)));
+        assertThat(first.get(2, TimeUnit.SECONDS).succeeded()).isTrue();
+        sleep(50);
+        assertThat(second).isNotDone();
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "command.accepted", "commandId", "cmd-late",
+                "correlationId", "corr-b", "status", "ACCEPTED",
+                "connectionId", "conn-1", "epoch", 1)));
+        CommandOutcome secondOutcome = second.get(2, TimeUnit.SECONDS);
+        assertThat(secondOutcome.succeeded()).isTrue();
+        assertThat(secondOutcome.correlationId()).isEqualTo("corr-b");
+        assertThat(secondOutcome.result()).containsEntry("ok", true);
+    }
+
+    @Test
+    void duplicateInFlightInvokesWithSameIdempotencyKeyCompleteTogether() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        node = baseBuilder(transport).build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        CompletableFuture<CommandOutcome> first = node.invoke("agent-2", "echo", Map.of(),
+                CommandOptions.builder().correlationId("corr-a").idempotencyKey("idem-x").build());
+        CompletableFuture<CommandOutcome> second = node.invoke("agent-2", "echo", Map.of(),
+                CommandOptions.builder().correlationId("corr-b").idempotencyKey("idem-x").build());
+        awaitUntil("two commands sent", () -> transport.countOfType("command.request") == 2);
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "command.accepted", "commandId", "cmd-same",
+                "correlationId", "corr-a", "status", "ACCEPTED",
+                "connectionId", "conn-1", "epoch", 1)));
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "command.accepted", "commandId", "cmd-same",
+                "correlationId", "corr-b", "status", "ACCEPTED",
+                "connectionId", "conn-1", "epoch", 1)));
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "command.result", "commandId", "cmd-same",
+                "result", Map.of("ok", true),
+                "connectionId", "conn-1", "epoch", 1)));
+
+        assertThat(first.get(2, TimeUnit.SECONDS).correlationId()).isEqualTo("corr-a");
+        assertThat(second.get(2, TimeUnit.SECONDS).correlationId()).isEqualTo("corr-b");
+    }
+
+    @Test
+    void eventErrorFrameClearsPendingAndInvokesHandler() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        List<StreamEvent> failedEvents = new ArrayList<>();
+        List<LatticeException> failures = new ArrayList<>();
+        node = baseBuilder(transport)
+                .eventErrorHandler((event, error) -> {
+                    failedEvents.add(event);
+                    failures.add(error);
+                })
+                .build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        node.publish(StreamEvent.of("e1", "s1", 1, Map.of("n", 1)));
+        awaitUntil("event sent", () -> transport.countOfType("event") == 1);
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "error",
+                "code", "E_CONFLICT",
+                "message", "event conflict",
+                "frameType", "event",
+                "eventId", "e1",
+                "streamId", "s1",
+                "connectionId", "conn-1",
+                "epoch", 1)));
+
+        assertThat(failedEvents).hasSize(1);
+        assertThat(failedEvents.get(0).eventId()).isEqualTo("e1");
+        assertThat(failures.get(0).code()).isEqualTo("E_CONFLICT");
+
+        transport.connections.get(0).listener.onClose(1013, "restart");
+        awaitUntil("reconnected", () -> transport.connections.size() == 2
+                && node.isEstablished() && node.epoch() == 2L);
+        sleep(100);
+        assertThat(transport.countOfType("event")).isEqualTo(1);
+        node.publish(StreamEvent.of("e2", "s1", 2, Map.of("n", 2)));
+        awaitUntil("new event sent", () -> transport.countOfType("event") == 2);
+    }
+
+    @Test
+    void normalCompletedResultsDoNotEvictEarlyResultCache() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        node = baseBuilder(transport).build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        CompletableFuture<CommandOutcome> early = node.invoke("agent-2", "early", Map.of(),
+                CommandOptions.builder().correlationId("corr-early").build());
+        awaitUntil("early command sent", () -> transport.countOfType("command.request") == 1);
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "command.result",
+                "commandId", "cmd-early",
+                "correlationId", "corr-old",
+                "result", Map.of("early", true),
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        sleep(30);
+        assertThat(early).isNotDone();
+
+        int normalCount = 260;
+        List<CompletableFuture<CommandOutcome>> normal = new ArrayList<>();
+        for (int i = 0; i < normalCount; i++) {
+            normal.add(node.invoke("agent-2", "op", Map.of(),
+                    CommandOptions.builder().correlationId("corr-normal-" + i).build()));
+        }
+        awaitUntil("normal commands sent",
+                () -> transport.countOfType("command.request") == normalCount + 1);
+        for (int i = 0; i < normalCount; i++) {
+            transport.pushLatest(JsonSupport.write(mapOf(
+                    "v", 1,
+                    "type", "command.result",
+                    "commandId", "cmd-normal-" + i,
+                    "correlationId", "corr-normal-" + i,
+                    "result", Map.of("ok", true),
+                    "connectionId", "conn-1",
+                    "epoch", 1)));
+        }
+        for (CompletableFuture<CommandOutcome> future : normal) {
+            assertThat(future.get(2, TimeUnit.SECONDS).succeeded()).isTrue();
+        }
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "command.accepted",
+                "commandId", "cmd-early",
+                "correlationId", "corr-early",
+                "status", "ACCEPTED",
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        CommandOutcome outcome = early.get(2, TimeUnit.SECONDS);
+        assertThat(outcome.succeeded()).isTrue();
+        assertThat(outcome.result()).containsEntry("early", true);
+    }
+
+    private static LatticeNode.Builder baseBuilder(FakeTransport transport) {
+        return LatticeNode.builder()
+                .gatewayUrl("ws://127.0.0.1:8080/ws/agent-gateway")
+                .credential(CredentialProvider.staticToken("node-secret-token"))
+                .profile(AgentProfile.builder("agent-1", "worker").build())
+                .transport(transport)
+                .reconnect(Duration.ofMillis(20), Duration.ofMillis(80), false)
+                .handshakeTimeout(Duration.ofSeconds(2))
+                .invokeTimeout(Duration.ofSeconds(2));
+    }
+
+    private static void autoHello(FakeTransport transport, long intervalMs, long timeoutMs) {
+        transport.onSend = sent -> {
+            if ("hello".equals(sent.type())) {
+                replyHelloAck(transport, sent, intervalMs, timeoutMs);
+            }
+        };
+    }
+
+    private static void replyHelloAck(FakeTransport transport, FakeTransport.Sent sent,
+                                      long intervalMs, long timeoutMs) {
+        int number = sent.connectionIndex() + 1;
+        transport.push(transport.connections.get(sent.connectionIndex()), JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "hello.ack",
+                "connectionId", "conn-" + number,
+                "epoch", number,
+                "heartbeatIntervalMs", intervalMs,
+                "heartbeatTimeoutMs", timeoutMs,
+                "serverTime", "2026-01-01T00:00:00Z",
+                "protocolVersion", "v1")));
+    }
+
+    private static int indexOfType(List<FakeTransport.Sent> sent, String type, String commandId) {
+        for (int i = 0; i < sent.size(); i++) {
+            Map<String, Object> frame = sent.get(i).frame();
+            if (type.equals(frame.get("type")) && commandId.equals(frame.get("commandId"))) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static Map<String, Object> mapOf(Object... keyValues) {
+        Map<String, Object> map = new LinkedHashMap<>();
+        for (int i = 0; i < keyValues.length; i += 2) {
+            map.put((String) keyValues[i], keyValues[i + 1]);
+        }
+        return map;
+    }
+
+    private static void awaitUntil(String description, BooleanSupplier condition) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+        while (System.nanoTime() < deadline) {
+            if (condition.getAsBoolean()) {
+                return;
+            }
+            sleep(10);
+        }
+        throw new AssertionError("timed out waiting for: " + description);
+    }
+
+    private static void sleep(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(interrupted);
+        }
+    }
+}
