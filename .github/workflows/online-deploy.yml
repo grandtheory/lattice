@@ -1,0 +1,167 @@
+# Put an already-built `main` commit on the production host.
+#
+# The only accepted source is `main`, and the named SHA must have both a
+# successful Online Build and a green CI run. This workflow uploads that
+# artifact and runs the host's installed deploy script; it never builds.
+#
+# `production` is the approval gate. Rollback is another dispatch with an
+# older SHA that still has an Online Build.
+name: Online Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "40-character main commit SHA (default: this dispatch's commit)"
+        required: false
+        default: ""
+      notes:
+        description: "Short note shown in the run summary"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  deploy:
+    name: Deploy
+    environment: production
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: lattice-online-deploy
+      cancel-in-progress: false
+    env:
+      SHA: ${{ inputs.sha || github.sha }}
+      NOTES: ${{ inputs.notes }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check the dispatch
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::dispatch this workflow from main (was $GITHUB_REF)" >&2
+            exit 1
+          fi
+          if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::sha must be a full 40-character commit SHA (was '$SHA')" >&2
+            exit 1
+          fi
+
+      - name: Resolve the deployment target
+        env:
+          PROD_HOST: ${{ vars.PROD_DEPLOY_HOST }}
+          PROD_USER: ${{ vars.PROD_DEPLOY_USER }}
+          PROD_KEY: ${{ secrets.PROD_DEPLOY_KEY }}
+          PROD_KNOWN_HOSTS: ${{ secrets.PROD_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          missing=""
+          [ -n "$PROD_HOST" ] || missing="$missing PROD_DEPLOY_HOST"
+          [ -n "$PROD_USER" ] || missing="$missing PROD_DEPLOY_USER"
+          [ -n "$PROD_KEY" ] || missing="$missing PROD_DEPLOY_KEY"
+          if [ -n "$missing" ]; then
+            echo "::error::the production environment does not define:$missing" >&2
+            exit 1
+          fi
+          if ! [[ "$PROD_HOST" =~ ^[A-Za-z0-9.-]+$ ]]; then
+            echo "::error::PROD_DEPLOY_HOST is not a hostname" >&2
+            exit 1
+          fi
+          if ! [[ "$PROD_USER" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::PROD_DEPLOY_USER is not a username" >&2
+            exit 1
+          fi
+          key="$RUNNER_TEMP/lattice_prod_deploy_key"
+          (umask 077; printf '%s\n' "$PROD_KEY" > "$key")
+          opts="-i $key -o BatchMode=yes -o ConnectTimeout=15"
+          if [ -n "${PROD_KNOWN_HOSTS:-}" ]; then
+            known="$RUNNER_TEMP/lattice_prod_known_hosts"
+            (umask 077; printf '%s\n' "$PROD_KNOWN_HOSTS" > "$known")
+            opts="$opts -o UserKnownHostsFile=$known -o StrictHostKeyChecking=yes"
+          else
+            opts="$opts -o StrictHostKeyChecking=accept-new"
+          fi
+          {
+            echo "DEPLOY_HOST=$PROD_HOST"
+            echo "DEPLOY_USER=$PROD_USER"
+            echo "DEPLOY_KEY=$key"
+            echo "SSH_OPTS=$opts"
+          } >> "$GITHUB_ENV"
+
+      - name: Require Online Build and green CI for the SHA
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          successful_job() {
+            local workflow=$1 job=$2 runs run ids
+            runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$SHA&per_page=50")" \
+              || { echo "::error::could not list $workflow runs" >&2; return 1; }
+            ids="$(printf '%s' "$runs" | python3 -c \
+              'import json,sys; print("\n".join(str(r["id"]) for r in json.load(sys.stdin).get("workflow_runs", [])))')"
+            while read -r run; do
+              [ -n "$run" ] || continue
+              head="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq '.head_sha')"
+              [ "$head" = "$SHA" ] || continue
+              conclusion="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs" \
+                --jq ".jobs[] | select(.name == \"$job\") | .conclusion")"
+              if [ "$conclusion" = "success" ]; then
+                echo "$run"
+                return 0
+              fi
+            done <<< "$ids"
+            return 1
+          }
+          build_run="$(successful_job online-build.yml Build)" \
+            || { echo "::error::no successful Online Build for $SHA; wait for the build or rebuild it" >&2; exit 1; }
+          ci_run="$(successful_job ci.yml verify)" \
+            || { echo "::error::CI is not green for $SHA; online deploy requires a passing CI run" >&2; exit 1; }
+          compare="$(gh api "repos/$GITHUB_REPOSITORY/compare/$SHA...main" --jq '.status')" \
+            || { echo "::error::could not compare $SHA with main" >&2; exit 1; }
+          case "$compare" in
+            ahead|identical) ;;
+            *) echo "::error::$SHA is not on main (compare=$compare); online deploy only accepts main commits" >&2
+               exit 1 ;;
+          esac
+          echo "build_run=$build_run" >> "$GITHUB_OUTPUT"
+          echo "ci_run=$ci_run" >> "$GITHUB_OUTPUT"
+          echo "using Online Build $build_run and CI $ci_run for $SHA (on main)"
+
+      - name: Download the server jar
+        uses: actions/download-artifact@v4
+        with:
+          name: lattice-online-server-jar
+          run-id: ${{ steps.gate.outputs.build_run }}
+          github-token: ${{ github.token }}
+          path: dist
+
+      - name: Upload and deploy the server jar
+        run: |
+          set -euo pipefail
+          jar="$(ls dist/lattice-server-*.jar 2>/dev/null | head -1 || true)"
+          [ -n "$jar" ] || { echo "::error::server jar was not downloaded" >&2; exit 1; }
+          local_sum="$(sha256sum deploy/production/lattice-deploy.sh | awk '{print $1}')"
+          remote_sum="$(ssh $SSH_OPTS "$DEPLOY_USER@$DEPLOY_HOST" \
+            "sha256sum /usr/local/sbin/lattice-deploy.sh | cut -d' ' -f1")"
+          if [ "$local_sum" != "$remote_sum" ]; then
+            echo "::error::/usr/local/sbin/lattice-deploy.sh on the host does not match this commit; run the production bootstrap" >&2
+            exit 1
+          fi
+          rsync -az --chown=root:root -e "ssh $SSH_OPTS" \
+            "$jar" "$DEPLOY_USER@$DEPLOY_HOST:/opt/lattice/incoming-$SHA.jar"
+          jar_sha="$(sha256sum "$jar" | awk '{print $1}')"
+          ssh $SSH_OPTS "$DEPLOY_USER@$DEPLOY_HOST" \
+            "/usr/local/sbin/lattice-deploy.sh deploy '$SHA' '$jar_sha'"
+          {
+            echo "### Lattice production deploy"
+            echo ""
+            echo "- commit: \`$SHA\`"
+            echo "- host: \`$DEPLOY_HOST\`"
+            if [ -n "${NOTES:-}" ]; then echo "- notes: $NOTES"; fi
+          } >> "$GITHUB_STEP_SUMMARY"
