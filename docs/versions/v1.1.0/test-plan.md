@@ -80,7 +80,7 @@
   - 新增/相关测试重复 3 轮：`LatticeNodeTest`、`CommandReplyTest`、`SubscribeRequestTest` 均通过。
   - 版本与文档检查：`sdk/java/pom.xml` 与 `LatticeProtocol.SDK_VERSION` = `1.1.0-SNAPSHOT`；`sdk/java/README.md` 含 1.1.x 兼容矩阵、`EventReplayHandler`/`EventReplaySink`、取消/线程/限制、`CommandReply.withAfterResult` 与「重放事件不进入 buffer」说明；三份交付文档齐全。
   - 循环审计：首轮 4 路只读审计（代码正确性 / 规格一致 / 规格 vs 代码 / 文档引用）发现 1 条 high（`failConnection` 清理回放晚于重连调度的竞态）、3 条 medium（handler 返回后 sink 失效、T2 未真实验证替代默认重放、重放帧预校验过严）及若干 low；已全部修复或回写文档。第 2 轮复审无 blocker/high，新发现的 low（跨重连旧线程按订阅 ID 误取消、设计文档锁序/流程图、取消优先与 handler 异常后 sink 断言、T5 JDK 口径）已修复；保留项为 owner-only 的 `.dev-sop/profile.md` 环境说明与 README 既有常量重复值。详见 PR 审计总结。
-  - CI：待推送分支后确认（PR 阶段）。
+  - CI：PR #3 的 GitHub Actions `verify`（SDK + server，JDK 25）通过：https://github.com/grandtheory/lattice/actions/runs/51952546223（2026-12-26）。
   - `mvn -B -ntp -f server/pom.xml verify`：按 `.dev-sop/audit.md` 豁免，由 CI 覆盖。
 
 ## 已知问题
