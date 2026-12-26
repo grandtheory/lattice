@@ -11,7 +11,7 @@
     <relativePath/>
   </parent>
 
-  <groupId>io.github.grandtheory</groupId>
+  <groupId>cn.grandtheory</groupId>
   <artifactId>lattice-server</artifactId>
   <version>0.1.0-SNAPSHOT</version>
 
