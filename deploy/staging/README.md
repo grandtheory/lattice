@@ -12,7 +12,7 @@ shared staging host behind nginx at `https://lattice.staging.skillmasterai.com`
 | `/etc/lattice/staging/service.env` | Runtime environment, mode `640` `root:lattice` |
 | `/etc/lattice/staging/application.properties` | Caller token map, mode `640` `root:lattice` |
 | `/etc/systemd/system/lattice-staging.service` | systemd unit |
-| `/etc/nginx/conf.d/lattice/lattice.conf` | nginx reverse proxy |
+| `/etc/nginx/conf.d/lattice.conf` | nginx reverse proxy |
 
 The service runs as the dedicated system user `lattice` and listens on
 `127.0.0.1:18610`.
@@ -60,9 +60,8 @@ install -o root -g root -m 644 server/target/lattice-server-0.1.0-SNAPSHOT.jar \
 
 install -o root -g root -m 644 deploy/staging/lattice-staging.service \
   /etc/systemd/system/lattice-staging.service
-install -d -o root -g root -m 755 /etc/nginx/conf.d/lattice
 install -o root -g root -m 644 deploy/staging/lattice-staging.nginx.conf \
-  /etc/nginx/conf.d/lattice/lattice.conf
+  /etc/nginx/conf.d/lattice.conf
 
 systemctl daemon-reload
 systemctl enable --now lattice-staging
