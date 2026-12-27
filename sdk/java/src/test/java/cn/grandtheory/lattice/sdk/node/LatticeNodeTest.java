@@ -2363,8 +2363,14 @@ class LatticeNodeTest {
                 "v", 1, "type", "catalog.request", "requestId", "req-space",
                 "sourceRef", "   ", "connectionId", "conn-1", "epoch", 1)));
         awaitUntil("catalog sourceRef preserved", () -> catalogRequests.size() == 2);
-        assertThat(catalogRequests.get(0).sourceRef()).isEmpty();
-        assertThat(catalogRequests.get(1).sourceRef()).isEqualTo("   ");
+        assertThat(catalogRequests).anySatisfy(request -> {
+            assertThat(request.requestId()).isEqualTo("req-empty");
+            assertThat(request.sourceRef()).isEmpty();
+        });
+        assertThat(catalogRequests).anySatisfy(request -> {
+            assertThat(request.requestId()).isEqualTo("req-space");
+            assertThat(request.sourceRef()).isEqualTo("   ");
+        });
 
         transport.pushLatest(JsonSupport.write(commandFrame("b-op", "   ", Map.of(), "conn-1", 1)));
         awaitUntil("blank operation error", () -> transport.countOfType("error") == 2);
