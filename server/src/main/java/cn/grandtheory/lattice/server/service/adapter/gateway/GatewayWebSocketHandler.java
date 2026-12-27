@@ -120,8 +120,7 @@ public final class GatewayWebSocketHandler extends TextWebSocketHandler {
                 case "result" -> handleResult(session, frame);
                 case "event" -> handleEvent(session, frame);
                 case "catalog.response" -> handleCatalogResponse(session, frame);
-                case "error" -> log.debug("ignoring inbound error frame: code={}",
-                        GatewayFrameCodec.text(frame, "code"));
+                case "error" -> handleAgentError(session, frame);
                 default -> sendError(session, NetworkErrorCode.UNSUPPORTED, "unsupported frame type: " + type,
                         GatewayFrameCodec.text(frame, "correlationId"), GatewayFrameCodec.text(frame, "commandId"));
             }
@@ -370,6 +369,63 @@ public final class GatewayWebSocketHandler extends TextWebSocketHandler {
             rejected.put("connectionId", session.connectionId());
             rejected.put("epoch", session.epoch());
             sendQuietly(session, rejected);
+        }
+    }
+
+    private void handleAgentError(GatewaySession session, Map<String, Object> frame) {
+        if (session == null || !session.established()
+                || !hub.isEstablishedCurrent(session.connectionId(), session.epoch())) {
+            log.debug("ignoring agent error frame on inactive session");
+            return;
+        }
+        String frameType = GatewayFrameCodec.text(frame, "frameType");
+        if (frameType != null && !"command".equals(frameType)
+                && !"command.request".equals(frameType)) {
+            log.debug("ignoring non-command agent error frame frameType={}", frameType);
+            return;
+        }
+        String connectionId = GatewayFrameCodec.text(frame, "connectionId");
+        Long epoch = GatewayFrameCodec.longValue(frame, "epoch");
+        if (connectionId == null || epoch == null
+                || !connectionId.equals(session.connectionId()) || epoch != session.epoch()) {
+            log.debug("ignoring agent error frame for missing or stale connection");
+            return;
+        }
+        String commandId = GatewayFrameCodec.text(frame, "commandId");
+        if (commandId == null) {
+            log.debug("ignoring agent error frame without commandId");
+            return;
+        }
+        String correlationId = GatewayFrameCodec.text(frame, "correlationId");
+        String errorCode;
+        String errorMessage;
+        Object errorNode = frame.get("error");
+        try {
+            if (errorNode != null) {
+                errorCode = errorCode(errorNode);
+                errorMessage = errorMessage(errorNode);
+            } else {
+                String code = GatewayFrameCodec.text(frame, "code");
+                errorCode = code == null ? "E_REJECTED" : code;
+                errorMessage = GatewayFrameCodec.text(frame, "message");
+            }
+        } catch (IllegalArgumentException invalid) {
+            log.debug("ignoring agent error frame with invalid error body commandId={}", commandId);
+            return;
+        }
+        if (errorMessage == null || errorMessage.isBlank()) {
+            errorMessage = errorCode;
+        }
+        try {
+            commands.onResult(session.agentId(), session.connectionId(), session.epoch(),
+                    new ResultNotice(null, List.of(commandId), correlationId, Map.of(),
+                            errorCode, errorMessage));
+            log.debug("agent command error recorded commandId={} code={}", commandId, errorCode);
+        } catch (NetworkException exception) {
+            log.debug("ignoring agent command error commandId={} code={}",
+                    commandId, exception.code().wire());
+        } catch (RuntimeException exception) {
+            log.warn("agent command error handling failed commandId={}", commandId, exception);
         }
     }
 

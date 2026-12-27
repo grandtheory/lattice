@@ -1,5 +1,6 @@
 package cn.grandtheory.lattice.sdk.node;
 
+import java.math.BigDecimal;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -107,7 +108,7 @@ public final class LatticeNode implements AutoCloseable {
 
     private final Map<String, Deque<StreamEvent>> streamBuffers = new HashMap<>();
     private final Map<String, Set<String>> streamEventIds = new HashMap<>();
-    private final LinkedHashMap<PendingEventKey, StreamEvent> pendingEvents = new LinkedHashMap<>();
+    private final LinkedHashMap<PendingEventKey, PendingEvent> pendingEvents = new LinkedHashMap<>();
     private final Map<String, String> subscriptions = new ConcurrentHashMap<>();
     private final Map<String, ReplayContext> activeReplays = new HashMap<>();
 
@@ -238,7 +239,7 @@ public final class LatticeNode implements AutoCloseable {
                 iterator.next();
                 iterator.remove();
             }
-            pendingEvents.put(pendingKey, event);
+            pendingEvents.put(pendingKey, new PendingEvent(event));
             if (isEstablished()) {
                 sendEventFrame(generation, event);
             }
@@ -529,7 +530,7 @@ public final class LatticeNode implements AutoCloseable {
     }
 
     private void handleHelloAck(long gen, Map<String, Object> frame) {
-        String ackConnectionId = text(frame, "connectionId");
+        String ackConnectionId = rawRequiredText(frame, "connectionId");
         Long ackEpoch = longValue(frame, "epoch");
         if (ackConnectionId == null || ackConnectionId.length() > 256
                 || ackEpoch == null || ackEpoch < 1) {
@@ -726,11 +727,14 @@ public final class LatticeNode implements AutoCloseable {
 
     private void flushPendingEvents(long gen) {
         synchronized (eventLock) {
-            for (StreamEvent event : new ArrayList<>(pendingEvents.values())) {
+            for (PendingEvent pending : new ArrayList<>(pendingEvents.values())) {
                 if (!isEstablished()) {
                     return;
                 }
-                sendEventFrame(gen, event);
+                if (pending.sentGeneration == gen) {
+                    continue;
+                }
+                sendEventFrame(gen, pending.event);
             }
         }
     }
@@ -755,18 +759,37 @@ public final class LatticeNode implements AutoCloseable {
         ensureFrameFits(eventFrame(event, "x".repeat(256), Long.MAX_VALUE), "event frame");
     }
 
-    private void sendEventFrame(long gen, StreamEvent event) {
+    private boolean sendEventFrame(long gen, StreamEvent event) {
         String conn;
         long ep;
         synchronized (stateLock) {
             if (gen != generation || state != NodeState.ESTABLISHED || connectionId == null
                     || closing) {
-                return;
+                return false;
             }
             conn = connectionId;
             ep = epoch;
         }
-        sendSessionFrame(gen, conn, ep, eventFrame(event, conn, ep));
+        long previousGeneration = 0L;
+        synchronized (eventLock) {
+            PendingEvent pending = pendingEvents.get(
+                    new PendingEventKey(event.streamId(), event.eventId()));
+            if (pending != null) {
+                previousGeneration = pending.sentGeneration;
+                pending.sentGeneration = gen;
+            }
+        }
+        boolean sent = sendSessionFrame(gen, conn, ep, eventFrame(event, conn, ep));
+        if (!sent) {
+            synchronized (eventLock) {
+                PendingEvent pending = pendingEvents.get(
+                        new PendingEventKey(event.streamId(), event.eventId()));
+                if (pending != null && pending.sentGeneration == gen) {
+                    pending.sentGeneration = previousGeneration;
+                }
+            }
+        }
+        return sent;
     }
 
     private void handleSubscribe(long gen, Map<String, Object> frame) {
@@ -774,8 +797,8 @@ public final class LatticeNode implements AutoCloseable {
             sendError(gen, "E_CONFLICT", "subscribe connectionId/epoch is not current", null, null);
             return;
         }
-        String subscriptionId = text(frame, "subscriptionId");
-        String streamId = text(frame, "streamId");
+        String subscriptionId = rawRequiredText(frame, "subscriptionId");
+        String streamId = rawRequiredText(frame, "streamId");
         if (subscriptionId == null || streamId == null) {
             sendError(gen, "E_VALIDATION", "subscribe requires subscriptionId and streamId",
                     null, null);
@@ -826,7 +849,7 @@ public final class LatticeNode implements AutoCloseable {
         if (!matchesCurrent(frame)) {
             return;
         }
-        String subscriptionId = text(frame, "subscriptionId");
+        String subscriptionId = rawRequiredText(frame, "subscriptionId");
         if (subscriptionId == null) {
             return;
         }
@@ -917,17 +940,36 @@ public final class LatticeNode implements AutoCloseable {
         if (!matchesCurrent(frame)) {
             return;
         }
-        String eventId = text(frame, "eventId");
+        String eventId = rawRequiredText(frame, "eventId");
         if (eventId == null) {
+            log.debug("ignoring event_ack without eventId");
             return;
         }
-        String streamId = text(frame, "streamId");
+        String streamId = rawRequiredText(frame, "streamId");
         if (streamId == null) {
             log.debug("ignoring event_ack without streamId eventId={}", eventId);
             return;
         }
+        Long sequence = longValue(frame, "sequence");
+        if (sequence == null || sequence <= 0) {
+            log.debug("ignoring event_ack with invalid sequence streamId={} eventId={}",
+                    streamId, eventId);
+            return;
+        }
+        PendingEventKey key = new PendingEventKey(streamId, eventId);
         synchronized (eventLock) {
-            pendingEvents.remove(new PendingEventKey(streamId, eventId));
+            PendingEvent pending = pendingEvents.get(key);
+            if (pending == null || pending.event.sequence() != sequence) {
+                log.debug("ignoring event_ack with unknown or mismatched event streamId={} eventId={} sequence={}",
+                        streamId, eventId, sequence);
+                return;
+            }
+            if (pending.sentGeneration != gen) {
+                log.debug("ignoring event_ack for unsent event streamId={} eventId={} sequence={}",
+                        streamId, eventId, sequence);
+                return;
+            }
+            pendingEvents.remove(key);
         }
     }
 
@@ -939,12 +981,12 @@ public final class LatticeNode implements AutoCloseable {
                     null, null);
             return;
         }
-        String requestId = text(frame, "requestId");
+        String requestId = rawRequiredText(frame, "requestId");
         if (requestId == null) {
             sendError(gen, "E_VALIDATION", "catalog.request requires requestId", null, null);
             return;
         }
-        String sourceRef = text(frame, "sourceRef");
+        String sourceRef = rawString(frame, "sourceRef");
         CatalogRequest request = new CatalogRequest(requestId, sourceRef, frame);
         String conn;
         long ep;
@@ -994,50 +1036,66 @@ public final class LatticeNode implements AutoCloseable {
     }
 
     private void handleCommandFrame(long gen, Map<String, Object> frame) {
-        String correlationId = text(frame, "correlationId");
-        String commandId = text(frame, "commandId");
+        String correlationIdRaw = rawString(frame, "correlationId");
+        String correlationId = correlationIdRaw == null || correlationIdRaw.isBlank()
+                ? null : correlationIdRaw;
+        String commandIdRaw = rawString(frame, "commandId");
+        String echoCorrelationId = echoableId(correlationIdRaw);
+        String echoCommandId = echoableId(commandIdRaw);
+        Object rawConnection = frame.get("connectionId");
+        Object rawEpoch = frame.get("epoch");
+        boolean validConnection = rawConnection instanceof String text && !text.isBlank();
+        Long parsedEpoch = rawEpoch instanceof Number number ? integralLongValue(number) : null;
+        boolean validEpoch = parsedEpoch != null && parsedEpoch >= 1;
+        if (!validConnection || !validEpoch) {
+            sendError(gen, "E_VALIDATION", "command requires connectionId and epoch",
+                    echoCorrelationId, echoCommandId);
+            return;
+        }
         if (!matchesCurrent(frame)) {
-            if (frame.get("connectionId") == null || frame.get("epoch") == null) {
-                sendError(gen, "E_VALIDATION", "command requires connectionId and epoch",
-                        correlationId, commandId);
-            } else {
-                sendError(gen, "E_CONFLICT", "command connectionId/epoch is not current",
-                        correlationId, commandId);
-            }
+            sendError(gen, "E_CONFLICT", "command connectionId/epoch is not current",
+                    echoCorrelationId, echoCommandId);
             return;
         }
-        if (commandId == null) {
-            sendError(gen, "E_VALIDATION", "command requires commandId", correlationId, null);
+        if (commandIdRaw == null || commandIdRaw.isBlank()) {
+            sendError(gen, "E_VALIDATION", "command requires commandId", echoCorrelationId, null);
             return;
         }
-        String operation = text(frame, "operation");
+        if (commandIdRaw.length() > 256
+                || (correlationIdRaw != null && correlationIdRaw.length() > 256)) {
+            sendError(gen, "E_VALIDATION", "commandId/correlationId 长度不能超过 256",
+                    echoCorrelationId, echoCommandId);
+            return;
+        }
+        String operation = rawRequiredText(frame, "operation");
         if (operation == null) {
-            rejectCommand(gen, commandId, "command requires operation");
+            sendError(gen, "E_VALIDATION", "command requires operation",
+                    correlationId, commandIdRaw);
             return;
         }
         Map<String, Object> args;
         Map<String, Object> headers;
         try {
-            args = mapValue(frame, "args");
+            args = requiredMap(frame, "args");
             headers = mapValue(frame, "headers");
         } catch (IllegalArgumentException invalid) {
-            rejectCommand(gen, commandId, invalid.getMessage());
+            sendError(gen, "E_VALIDATION", invalid.getMessage(), correlationId, commandIdRaw);
             return;
         }
         Instant deadlineAt;
         try {
-            deadlineAt = instantValue(frame, "deadlineAt");
+            deadlineAt = rawInstantValue(frame, "deadlineAt");
         } catch (IllegalArgumentException invalid) {
-            rejectCommand(gen, commandId, invalid.getMessage());
+            sendError(gen, "E_VALIDATION", invalid.getMessage(), correlationId, commandIdRaw);
             return;
         }
         NodeCommandRequest request = new NodeCommandRequest(
-                commandId,
+                commandIdRaw,
                 correlationId,
-                text(frame, "idempotencyKey"),
-                text(frame, "sourceRef"),
-                text(frame, "sourceAgentId"),
-                text(frame, "targetAgentId"),
+                rawOptionalText(frame, "idempotencyKey"),
+                rawString(frame, "sourceRef"),
+                rawOptionalText(frame, "sourceAgentId"),
+                rawOptionalText(frame, "targetAgentId"),
                 operation,
                 args,
                 headers,
@@ -1054,33 +1112,81 @@ public final class LatticeNode implements AutoCloseable {
         workers.execute(() -> executeCommand(gen, conn, ep, request));
     }
 
+    private static String echoableId(String value) {
+        return value == null || value.isBlank() || value.length() > 256 ? null : value;
+    }
+
     private void executeCommand(long gen, String conn, long ep, NodeCommandRequest request) {
+        if (commandHandler == null) {
+            if (!sendAck(gen, conn, ep, request.commandId())) {
+                return;
+            }
+            sendResultReply(gen, conn, ep, request,
+                    CommandReply.failure("E_UNSUPPORTED", "no command handler configured"));
+            return;
+        }
+        CommandDecision decision;
+        try {
+            decision = commandHandler.beforeAck(request);
+        } catch (RuntimeException failure) {
+            log.warn("command beforeAck failed agentId={} commandId={} operation={}: {}",
+                    profile.agentId(), request.commandId(), request.operation(),
+                    failure.getClass().getSimpleName());
+            decision = null;
+        }
+        if (decision == null) {
+            if (!sendAck(gen, conn, ep, request.commandId())) {
+                return;
+            }
+            sendResultReply(gen, conn, ep, request,
+                    CommandReply.failure("E_INTERNAL", "command handler failed"));
+            return;
+        }
+        switch (decision.action()) {
+            case ACK_ONLY -> {
+                sendAck(gen, conn, ep, request.commandId());
+            }
+            case RESULT_ONLY -> {
+                CommandReply reply = decision.reply();
+                if (reply == null) {
+                    reply = CommandReply.failure("E_INTERNAL", "command decision returned null reply");
+                }
+                sendResultReply(gen, conn, ep, request, reply);
+            }
+            case ACK_AND_HANDLE -> {
+                if (!sendAck(gen, conn, ep, request.commandId())) {
+                    return;
+                }
+                CommandReply reply;
+                try {
+                    reply = commandHandler.handle(request);
+                    if (reply == null) {
+                        reply = CommandReply.failure("E_INTERNAL", "command handler returned null");
+                    }
+                } catch (RuntimeException failure) {
+                    log.warn("command handler failed agentId={} commandId={} operation={}: {}",
+                            profile.agentId(), request.commandId(), request.operation(),
+                            failure.getClass().getSimpleName());
+                    reply = CommandReply.failure("E_INTERNAL", "command handler failed");
+                }
+                sendResultReply(gen, conn, ep, request, reply);
+            }
+        }
+    }
+
+    private boolean sendAck(long gen, String conn, long ep, String commandId) {
         Map<String, Object> ack = new LinkedHashMap<>();
         ack.put("v", LatticeProtocol.FRAME_VERSION);
         ack.put("type", "ack");
-        ack.put("commandId", request.commandId());
+        ack.put("commandId", commandId);
         ack.put("accepted", true);
         ack.put("connectionId", conn);
         ack.put("epoch", ep);
-        if (!sendSessionFrame(gen, conn, ep, ack)) {
-            return;
-        }
-        CommandReply reply;
-        if (commandHandler == null) {
-            reply = CommandReply.failure("E_UNSUPPORTED", "no command handler configured");
-        } else {
-            try {
-                reply = commandHandler.handle(request);
-                if (reply == null) {
-                    reply = CommandReply.failure("E_INTERNAL", "command handler returned null");
-                }
-            } catch (RuntimeException failure) {
-                log.warn("command handler failed agentId={} commandId={} operation={}: {}",
-                        profile.agentId(), request.commandId(), request.operation(),
-                        failure.getClass().getSimpleName());
-                reply = CommandReply.failure("E_INTERNAL", "command handler failed");
-            }
-        }
+        return sendSessionFrame(gen, conn, ep, ack);
+    }
+
+    private void sendResultReply(long gen, String conn, long ep, NodeCommandRequest request,
+                                 CommandReply reply) {
         Runnable afterResult = reply.afterResult();
         Map<String, Object> result = resultFrame(conn, ep, request, reply);
         if (!frameFits(result, RELAY_HEADROOM_BYTES)) {
@@ -1116,29 +1222,11 @@ public final class LatticeNode implements AutoCloseable {
         return result;
     }
 
-    private void rejectCommand(long gen, String commandId, String reason) {
-        String conn = connectionId;
-        long ep = epoch;
-        if (conn == null) {
-            return;
-        }
-        log.warn("rejecting command agentId={} commandId={}: {}",
-                profile.agentId(), commandId, reason);
-        Map<String, Object> ack = new LinkedHashMap<>();
-        ack.put("v", LatticeProtocol.FRAME_VERSION);
-        ack.put("type", "ack");
-        ack.put("commandId", commandId);
-        ack.put("accepted", false);
-        ack.put("connectionId", conn);
-        ack.put("epoch", ep);
-        sendSessionFrame(gen, conn, ep, ack);
-    }
-
     private void handleErrorFrame(Map<String, Object> frame) {
         String code = text(frame, "code");
         String message = text(frame, "message");
-        String correlationId = text(frame, "correlationId");
-        String commandId = text(frame, "commandId");
+        String correlationId = rawOptionalText(frame, "correlationId");
+        String commandId = rawOptionalText(frame, "commandId");
         String frameType = text(frame, "frameType");
         log.warn("gateway error agentId={} code={} message={} frameType={} commandId={} correlationId={}",
                 profile.agentId(), code, message, frameType, commandId, correlationId);
@@ -1207,13 +1295,13 @@ public final class LatticeNode implements AutoCloseable {
     }
 
     private void handleEventErrorFrame(Map<String, Object> frame) {
-        String eventId = text(frame, "eventId");
-        String streamId = text(frame, "streamId");
+        String eventId = rawRequiredText(frame, "eventId");
+        String streamId = rawRequiredText(frame, "streamId");
         if (eventId == null || streamId == null) {
             log.debug("ignoring event error without eventId/streamId");
             return;
         }
-        StreamEvent removed;
+        PendingEvent removed;
         synchronized (eventLock) {
             removed = pendingEvents.remove(new PendingEventKey(streamId, eventId));
             Deque<StreamEvent> buffer = streamBuffers.get(streamId);
@@ -1249,7 +1337,7 @@ public final class LatticeNode implements AutoCloseable {
                 profile.agentId(), streamId, eventId, failure.code(), failure.getMessage());
         if (eventErrorHandler != null) {
             try {
-                eventErrorHandler.onEventError(removed, failure);
+                eventErrorHandler.onEventError(removed.event, failure);
             } catch (RuntimeException callbackFailure) {
                 log.warn("event error handler failed: {}",
                         callbackFailure.getClass().getSimpleName());
@@ -1263,7 +1351,7 @@ public final class LatticeNode implements AutoCloseable {
         if (!matchesCurrent(frame)) {
             return;
         }
-        String correlationId = text(frame, "correlationId");
+        String correlationId = rawOptionalText(frame, "correlationId");
         if (correlationId == null) {
             return;
         }
@@ -1272,7 +1360,7 @@ public final class LatticeNode implements AutoCloseable {
             return;
         }
         String status = text(frame, "status");
-        String commandId = text(frame, "commandId");
+        String commandId = rawOptionalText(frame, "commandId");
         if ("REJECTED".equalsIgnoreCase(status)) {
             removePendingInvoke(correlationId);
             Map<String, Object> error = mapValueOrNull(frame, "error");
@@ -1310,9 +1398,9 @@ public final class LatticeNode implements AutoCloseable {
         if (!matchesCurrent(frame)) {
             return;
         }
-        String commandId = text(frame, "commandId");
+        String commandId = rawOptionalText(frame, "commandId");
         List<String> commandIds = stringList(frame, "commandIds");
-        String correlationId = text(frame, "correlationId");
+        String correlationId = rawOptionalText(frame, "correlationId");
         Map<String, Object> result = mapValueOrNull(frame, "result");
         String errorCode = null;
         String errorMessage = null;
@@ -1329,7 +1417,7 @@ public final class LatticeNode implements AutoCloseable {
         } else if (errorNode instanceof String text && !text.isBlank()) {
             errorCode = text;
         }
-        String resultId = text(frame, "resultId");
+        String resultId = rawOptionalText(frame, "resultId");
         CachedResult cached = new CachedResult(result, errorCode, errorMessage, resultId,
                 System.nanoTime(), resultSizeBytes(result));
 
@@ -1620,11 +1708,9 @@ public final class LatticeNode implements AutoCloseable {
             return false;
         }
         Object frameConnection = frame.get("connectionId");
-        Object frameEpoch = frame.get("epoch");
         Long parsedEpoch = longValue(frame, "epoch");
         return frameConnection instanceof String text && text.equals(current)
-                && (frameEpoch instanceof Number number && number.longValue() == epoch
-                || parsedEpoch != null && parsedEpoch == epoch);
+                && parsedEpoch != null && parsedEpoch == epoch;
     }
 
     private static String text(Map<String, Object> frame, String key) {
@@ -1636,10 +1722,25 @@ public final class LatticeNode implements AutoCloseable {
         return text.isEmpty() ? null : text;
     }
 
+    private static String rawString(Map<String, Object> frame, String key) {
+        Object value = frame.get(key);
+        return value instanceof String string ? string : null;
+    }
+
+    private static String rawRequiredText(Map<String, Object> frame, String key) {
+        String value = rawString(frame, key);
+        return value == null || value.isBlank() ? null : value;
+    }
+
+    private static String rawOptionalText(Map<String, Object> frame, String key) {
+        String value = rawString(frame, key);
+        return value == null || value.isBlank() ? null : value;
+    }
+
     private static Long longValue(Map<String, Object> frame, String key) {
         Object value = frame.get(key);
         if (value instanceof Number number) {
-            return number.longValue();
+            return integralLongValue(number);
         }
         if (value instanceof String string && !string.isBlank()) {
             try {
@@ -1651,9 +1752,32 @@ public final class LatticeNode implements AutoCloseable {
         return null;
     }
 
+    private static Long integralLongValue(Number number) {
+        if (number instanceof Byte || number instanceof Short
+                || number instanceof Integer || number instanceof Long) {
+            return number.longValue();
+        }
+        try {
+            return new BigDecimal(number.toString()).longValueExact();
+        } catch (NumberFormatException | ArithmeticException invalid) {
+            return null;
+        }
+    }
+
     private static Map<String, Object> mapValue(Map<String, Object> frame, String key) {
         if (!frame.containsKey(key) || frame.get(key) == null) {
             return Map.of();
+        }
+        Object value = frame.get(key);
+        if (!(value instanceof Map<?, ?> map)) {
+            throw new IllegalArgumentException(key + " must be a JSON object");
+        }
+        return JsonSupport.copyMap(map);
+    }
+
+    private static Map<String, Object> requiredMap(Map<String, Object> frame, String key) {
+        if (!frame.containsKey(key) || frame.get(key) == null) {
+            throw new IllegalArgumentException(key + " must be a JSON object");
         }
         Object value = frame.get(key);
         if (!(value instanceof Map<?, ?> map)) {
@@ -1673,10 +1797,13 @@ public final class LatticeNode implements AutoCloseable {
         }
     }
 
-    private static Instant instantValue(Map<String, Object> frame, String key) {
-        String value = text(frame, key);
-        if (value == null) {
+    private static Instant rawInstantValue(Map<String, Object> frame, String key) {
+        Object raw = frame.get(key);
+        if (raw == null) {
             return null;
+        }
+        if (!(raw instanceof String value) || value.isBlank()) {
+            throw new IllegalArgumentException(key + " must be an ISO-8601 instant");
         }
         try {
             return Instant.parse(value);
@@ -1829,6 +1956,15 @@ public final class LatticeNode implements AutoCloseable {
     }
 
     private record PendingEventKey(String streamId, String eventId) {
+    }
+
+    private static final class PendingEvent {
+        private final StreamEvent event;
+        private long sentGeneration;
+
+        private PendingEvent(StreamEvent event) {
+            this.event = event;
+        }
     }
 
     private record CachedResult(Map<String, Object> result, String errorCode,

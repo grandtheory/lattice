@@ -57,4 +57,13 @@ class SubscribeRequestTest {
         assertThatThrownBy(() -> new SubscribeRequest("sub-1", "s1", 0, "conn-1", 0, Map.of()))
                 .isInstanceOf(IllegalArgumentException.class);
     }
+
+    @Test
+    void preservesRawTextValuesWithoutTrimming() {
+        SubscribeRequest request = new SubscribeRequest(
+                " sub 1 ", " stream 1 ", 0, " conn 1 ", 1, Map.of());
+        assertThat(request.subscriptionId()).isEqualTo(" sub 1 ");
+        assertThat(request.streamId()).isEqualTo(" stream 1 ");
+        assertThat(request.connectionId()).isEqualTo(" conn 1 ");
+    }
 }

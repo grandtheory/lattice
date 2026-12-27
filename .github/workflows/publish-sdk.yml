@@ -1,0 +1,111 @@
+# Manually publish the Java SDK to GitHub Packages, only from main and only after
+# the CI run for the same commit is green.
+name: Publish SDK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  packages: write
+
+concurrency:
+  group: publish-sdk
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish Java SDK to GitHub Packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SHA: ${{ github.sha }}
+    steps:
+      - name: Refuse a non-main dispatch
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Publish SDK only runs for main (was $GITHUB_REF)" >&2
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+
+      - name: Wait for CI on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          deadline=$((SECONDS + 2700))
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            rows="$(gh api \
+              "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SHA&per_page=50" \
+              --jq '.workflow_runs[] | select(.head_sha == "'"$SHA"'") | [.id, .event, .status, .conclusion] | @tsv')" \
+              || { echo "::error::could not list CI runs" >&2; exit 1; }
+            found=0
+            while IFS=$'\t' read -r id event status conclusion; do
+              [ -n "$id" ] || continue
+              [ "$event" = push ] || continue
+              if [ "$status" != completed ]; then continue; fi
+              if [ "$conclusion" = success ]; then
+                found=1
+                echo "CI $id is green for $SHA"
+                break
+              fi
+              echo "::error::CI $id for $SHA concluded $conclusion" >&2
+              exit 1
+            done <<< "$rows"
+            if [ "$found" = 1 ]; then break; fi
+            sleep 20
+          done
+          if [ "$found" != 1 ]; then
+            echo "::error::CI did not succeed for $SHA within 45 minutes" >&2
+            exit 1
+          fi
+
+      - name: Verify release version
+        run: |
+          set -euo pipefail
+          grep -q '<version>1.2.0</version>' sdk/java/pom.xml
+          grep -q 'SDK_VERSION = "1.2.0"' sdk/java/src/main/java/cn/grandtheory/lattice/sdk/LatticeProtocol.java
+
+      - name: Run SDK tests
+        run: mvn -B -ntp -f sdk/java/pom.xml verify
+
+      - name: Configure GitHub Packages credentials
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.m2"
+          chmod 700 "$HOME/.m2"
+          umask 077
+          cat > "$HOME/.m2/settings.xml" <<'SETTINGS'
+          <settings xmlns="http://maven.apache.org/SETTINGS/1.0.0"
+                    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                    xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.0.0 https://maven.apache.org/xsd/settings-1.0.0.xsd">
+            <servers>
+              <server>
+                <id>github</id>
+                <username>${env.GITHUB_ACTOR}</username>
+                <password>${env.GITHUB_TOKEN}</password>
+              </server>
+            </servers>
+          </settings>
+          SETTINGS
+          chmod 600 "$HOME/.m2/settings.xml"
+
+      - name: Deploy SDK to GitHub Packages
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_ACTOR: ${{ github.actor }}
+        run: mvn -B -ntp -f sdk/java/pom.xml deploy -DskipTests

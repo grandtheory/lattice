@@ -36,7 +36,7 @@ public record SubscribeRequest(
         if (value == null || value.isBlank()) {
             throw new IllegalArgumentException(name + " must not be blank");
         }
-        return value.trim();
+        return value;
     }
 
     private static Map<String, Object> immutableMap(Map<?, ?> source) {

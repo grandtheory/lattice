@@ -242,6 +242,180 @@ class AgentNetworkIntegrationTest {
     }
 
     @Test
+    void agentCommandErrorFrameCompletesCommandAndIgnoresStaleFrames() throws Exception {
+        Agent agent = createAgent(true);
+        try (AgentSocket socket = connect(agent.token())) {
+            socket.hello(agent.id());
+
+            CompletableFuture<HttpResponse<String>> firstFuture = submitAsync(agent.id(),
+                    map("operation", "op.echo"));
+            Map<String, Object> firstFrame = socket.nextFrame();
+            String firstCommandId = (String) firstFrame.get("commandId");
+            socket.send(map("v", 1, "type", "error", "code", "E_VALIDATION",
+                    "message", "command requires operation", "retryable", false,
+                    "commandId", firstCommandId,
+                    "correlationId", firstFrame.get("correlationId"),
+                    "connectionId", socket.connectionId, "epoch", socket.epoch));
+            HttpResponse<String> firstResponse = firstFuture.get(5, TimeUnit.SECONDS);
+            assertThat(firstResponse.statusCode()).isEqualTo(200);
+            Map<String, Object> firstOutcome = jsonMap(firstResponse);
+            assertThat(firstOutcome.get("status")).isEqualTo("FAILED");
+            assertThat(firstOutcome.get("errorCode")).isEqualTo("E_VALIDATION");
+            assertThat(firstOutcome.get("errorMessage")).isEqualTo("command requires operation");
+            Map<String, Object> row = database.jdbc().queryForMap(
+                    "SELECT status, error_code FROM agent_commands WHERE command_id = ?", firstCommandId);
+            assertThat(row.get("status")).isEqualTo("FAILED");
+            assertThat(row.get("error_code")).isEqualTo("E_VALIDATION");
+
+            // Duplicate/terminal error frames and unknown command errors are ignored.
+            socket.send(map("v", 1, "type", "error", "code", "E_VALIDATION",
+                    "message", "duplicate", "commandId", firstCommandId,
+                    "connectionId", socket.connectionId, "epoch", socket.epoch));
+            socket.send(map("v", 1, "type", "error", "code", "E_CONFLICT",
+                    "message", "unknown", "commandId", "cmd-unknown",
+                    "connectionId", socket.connectionId, "epoch", socket.epoch));
+            socket.send(map("v", 1, "type", "error", "code", "E_CONFLICT",
+                    "message", "stale", "commandId", "cmd-stale",
+                    "connectionId", "conn-old", "epoch", 99));
+            assertThat(socket.pollFrame(250)).isNull();
+            assertThat(database.jdbc().queryForMap(
+                    "SELECT status, error_code FROM agent_commands WHERE command_id = ?", firstCommandId)
+                    .get("error_code")).isEqualTo("E_VALIDATION");
+
+            // Stale, non-command, or missing-field error frames do not fail a routed command.
+            CompletableFuture<HttpResponse<String>> routedFuture = submitAsync(agent.id(),
+                    map("operation", "op.echo"));
+            Map<String, Object> routedFrame = socket.nextFrame();
+            String routedCommandId = (String) routedFrame.get("commandId");
+            socket.send(map("v", 1, "type", "error", "frameType", "event",
+                    "eventId", "evt-1", "streamId", "s1", "code", "E_REJECTED",
+                    "message", "event rejected", "commandId", routedCommandId,
+                    "connectionId", socket.connectionId, "epoch", socket.epoch));
+            socket.send(map("v", 1, "type", "error", "code", "E_VALIDATION",
+                    "message", "stale connection", "commandId", routedCommandId,
+                    "connectionId", "conn-old", "epoch", 99));
+            socket.send(map("v", 1, "type", "error", "code", "E_VALIDATION",
+                    "message", "missing connection", "commandId", routedCommandId));
+            socket.send(map("v", 1, "type", "error", "code", "E_VALIDATION",
+                    "message", "fractional epoch", "commandId", routedCommandId,
+                    "connectionId", socket.connectionId, "epoch", socket.epoch + 0.5));
+            socket.send(map("v", 1, "type", "error", "code", "E_VALIDATION",
+                    "message", "missing commandId",
+                    "connectionId", socket.connectionId, "epoch", socket.epoch));
+            assertThat(socket.pollFrame(250)).isNull();
+            assertThat(database.jdbc().queryForMap(
+                    "SELECT status FROM agent_commands WHERE command_id = ?", routedCommandId)
+                    .get("status")).isEqualTo("ROUTED");
+            socket.send(map("v", 1, "type", "ack", "commandId", routedCommandId, "accepted", true,
+                    "connectionId", socket.connectionId, "epoch", socket.epoch));
+            socket.send(map("v", 1, "type", "result", "commandId", routedCommandId,
+                    "connectionId", socket.connectionId, "epoch", socket.epoch,
+                    "result", map("ok", true)));
+            HttpResponse<String> routedResponse = routedFuture.get(5, TimeUnit.SECONDS);
+            assertThat(jsonMap(routedResponse).get("status")).isEqualTo("SUCCEEDED");
+
+            // An error frame from another agent connection cannot fail this agent's command.
+            Agent other = createAgent(true);
+            try (AgentSocket otherSocket = connect(other.token())) {
+                otherSocket.hello(other.id());
+                CompletableFuture<HttpResponse<String>> foreignFuture = submitAsync(agent.id(),
+                        map("operation", "op.echo"));
+                Map<String, Object> foreignFrame = socket.nextFrame();
+                String foreignCommandId = (String) foreignFrame.get("commandId");
+                otherSocket.send(map("v", 1, "type", "error", "code", "E_FORBIDDEN",
+                        "message", "wrong agent", "commandId", foreignCommandId,
+                        "connectionId", otherSocket.connectionId, "epoch", otherSocket.epoch));
+                assertThat(socket.pollFrame(250)).isNull();
+                assertThat(database.jdbc().queryForMap(
+                        "SELECT status FROM agent_commands WHERE command_id = ?", foreignCommandId)
+                        .get("status")).isEqualTo("ROUTED");
+                socket.send(map("v", 1, "type", "ack", "commandId", foreignCommandId, "accepted", true,
+                        "connectionId", socket.connectionId, "epoch", socket.epoch));
+                socket.send(map("v", 1, "type", "result", "commandId", foreignCommandId,
+                        "connectionId", socket.connectionId, "epoch", socket.epoch,
+                        "result", map("ok", true)));
+                HttpResponse<String> foreignResponse = foreignFuture.get(5, TimeUnit.SECONDS);
+                assertThat(jsonMap(foreignResponse).get("status")).isEqualTo("SUCCEEDED");
+            }
+
+            // An ACKED command is failed by an agent error and missing code defaults to E_REJECTED.
+            CompletableFuture<HttpResponse<String>> ackedFuture = submitAsync(agent.id(),
+                    map("operation", "op.echo"));
+            Map<String, Object> ackedFrame = socket.nextFrame();
+            String ackedCommandId = (String) ackedFrame.get("commandId");
+            socket.send(map("v", 1, "type", "ack", "commandId", ackedCommandId, "accepted", true,
+                    "connectionId", socket.connectionId, "epoch", socket.epoch));
+            socket.send(map("v", 1, "type", "error",
+                    "error", map("message", "no code supplied"), "commandId", ackedCommandId,
+                    "connectionId", socket.connectionId, "epoch", socket.epoch));
+            HttpResponse<String> ackedResponse = ackedFuture.get(5, TimeUnit.SECONDS);
+            Map<String, Object> ackedOutcome = jsonMap(ackedResponse);
+            assertThat(ackedOutcome.get("status")).isEqualTo("FAILED");
+            assertThat(ackedOutcome.get("errorCode")).isEqualTo("E_REJECTED");
+            assertThat(ackedOutcome.get("errorMessage")).isEqualTo("no code supplied");
+
+            // A string error body is also accepted.
+            CompletableFuture<HttpResponse<String>> stringFuture = submitAsync(agent.id(),
+                    map("operation", "op.echo"));
+            Map<String, Object> stringFrame = socket.nextFrame();
+            String stringCommandId = (String) stringFrame.get("commandId");
+            socket.send(map("v", 1, "type", "error", "error", "E_STRING_FAIL",
+                    "commandId", stringCommandId,
+                    "connectionId", socket.connectionId, "epoch", socket.epoch));
+            HttpResponse<String> stringResponse = stringFuture.get(5, TimeUnit.SECONDS);
+            Map<String, Object> stringOutcome = jsonMap(stringResponse);
+            assertThat(stringOutcome.get("status")).isEqualTo("FAILED");
+            assertThat(stringOutcome.get("errorCode")).isEqualTo("E_STRING_FAIL");
+            assertThat(stringOutcome.get("errorMessage")).isEqualTo("E_STRING_FAIL");
+
+            // Top-level missing code defaults to E_REJECTED; command.request frameType is accepted.
+            CompletableFuture<HttpResponse<String>> topLevelFuture = submitAsync(agent.id(),
+                    map("operation", "op.echo"));
+            Map<String, Object> topLevelFrame = socket.nextFrame();
+            String topLevelCommandId = (String) topLevelFrame.get("commandId");
+            socket.send(map("v", 1, "type", "error", "frameType", "command.request",
+                    "message", "top level no code", "commandId", topLevelCommandId,
+                    "connectionId", socket.connectionId, "epoch", socket.epoch));
+            HttpResponse<String> topLevelResponse = topLevelFuture.get(5, TimeUnit.SECONDS);
+            Map<String, Object> topLevelOutcome = jsonMap(topLevelResponse);
+            assertThat(topLevelOutcome.get("status")).isEqualTo("FAILED");
+            assertThat(topLevelOutcome.get("errorCode")).isEqualTo("E_REJECTED");
+            assertThat(topLevelOutcome.get("errorMessage")).isEqualTo("top level no code");
+
+            // Error object form is also accepted.
+            CompletableFuture<HttpResponse<String>> secondFuture = submitAsync(agent.id(),
+                    map("operation", "op.echo"));
+            Map<String, Object> secondFrame = socket.nextFrame();
+            String secondCommandId = (String) secondFrame.get("commandId");
+            socket.send(map("v", 1, "type", "error", "frameType", "command",
+                    "error", map("code", "E_FORBIDDEN", "message", "object error"),
+                    "commandId", secondCommandId,
+                    "connectionId", socket.connectionId, "epoch", socket.epoch));
+            HttpResponse<String> secondResponse = secondFuture.get(5, TimeUnit.SECONDS);
+            assertThat(secondResponse.statusCode()).isEqualTo(200);
+            Map<String, Object> secondOutcome = jsonMap(secondResponse);
+            assertThat(secondOutcome.get("status")).isEqualTo("FAILED");
+            assertThat(secondOutcome.get("errorCode")).isEqualTo("E_FORBIDDEN");
+            assertThat(secondOutcome.get("errorMessage")).isEqualTo("object error");
+
+            // Connection remains usable for subsequent commands.
+            CompletableFuture<HttpResponse<String>> thirdFuture = submitAsync(agent.id(),
+                    map("operation", "op.echo"));
+            Map<String, Object> thirdFrame = socket.nextFrame();
+            String thirdCommandId = (String) thirdFrame.get("commandId");
+            socket.send(map("v", 1, "type", "ack", "commandId", thirdCommandId, "accepted", true,
+                    "connectionId", socket.connectionId, "epoch", socket.epoch));
+            socket.send(map("v", 1, "type", "result", "commandId", thirdCommandId,
+                    "connectionId", socket.connectionId, "epoch", socket.epoch, "result", map("ok", true)));
+            HttpResponse<String> thirdResponse = thirdFuture.get(5, TimeUnit.SECONDS);
+            assertThat(thirdResponse.statusCode()).isEqualTo(200);
+            Map<String, Object> thirdOutcome = jsonMap(thirdResponse);
+            assertThat(thirdOutcome.get("status")).isEqualTo("SUCCEEDED");
+            assertThat(map(thirdOutcome.get("result"))).containsEntry("ok", true);
+        }
+    }
+
+    @Test
     void reconnectIncrementsEpochAndRejectsStaleFrames() throws Exception {
         Agent agent = createAgent(true);
         AgentSocket first = connect(agent.token());
