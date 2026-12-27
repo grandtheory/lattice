@@ -290,22 +290,22 @@ class LatticeNodeTest {
                 "headers", Map.of(),
                 "connectionId", "conn-1",
                 "epoch", 1)));
-        awaitUntil("one error and one rejected ack",
-                () -> transport.countOfType("error") == 1 && transport.countOfType("ack") == 1);
-
-        Map<String, Object> error = transport.sentOfType("error").get(0).frame();
-        assertThat(error)
-                .containsEntry("code", "E_CONFLICT")
-                .containsEntry("commandId", "stale-1");
-        Map<String, Object> rejectedAck = transport.sentOfType("ack").get(0).frame();
-        assertThat(rejectedAck)
-                .containsEntry("v", 1)
-                .containsEntry("type", "ack")
-                .containsEntry("commandId", "invalid-1")
-                .containsEntry("accepted", false)
-                .containsEntry("connectionId", "conn-1")
-                .containsEntry("epoch", 1);
+        awaitUntil("two protocol errors",
+                () -> transport.countOfType("error") == 2);
+        assertThat(transport.countOfType("ack")).isZero();
         assertThat(transport.countOfType("result")).isZero();
+        List<Map<String, Object>> errors = transport.sentOfType("error").stream()
+                .map(FakeTransport.Sent::frame).toList();
+        assertThat(errors).anySatisfy(error -> assertThat(error)
+                .containsEntry("code", "E_CONFLICT")
+                .containsEntry("commandId", "stale-1")
+                .containsEntry("connectionId", "conn-1")
+                .containsEntry("epoch", 1));
+        assertThat(errors).anySatisfy(error -> assertThat(error)
+                .containsEntry("code", "E_VALIDATION")
+                .containsEntry("commandId", "invalid-1")
+                .containsEntry("connectionId", "conn-1")
+                .containsEntry("epoch", 1));
     }
 
     @Test
@@ -2147,6 +2147,688 @@ class LatticeNodeTest {
         sleep(100);
         assertThat(callbacks.get()).isEqualTo(1);
         assertThat(transport.countOfType("result")).isEqualTo(1);
+    }
+
+
+    @Test
+    void preservesRawProtocolFieldsInCatalogCommandSubscribeAndHelloAck() {
+        FakeTransport transport = new FakeTransport();
+        transport.onSend = sent -> {
+            if ("hello".equals(sent.type())) {
+                transport.push(transport.connections.get(sent.connectionIndex()), JsonSupport.write(mapOf(
+                        "v", 1,
+                        "type", "hello.ack",
+                        "connectionId", " conn 1 ",
+                        "epoch", 1,
+                        "heartbeatIntervalMs", 60_000,
+                        "heartbeatTimeoutMs", 180_000,
+                        "serverTime", "2026-01-01T00:00:00Z",
+                        "protocolVersion", "v1")));
+            }
+        };
+        AtomicReference<CatalogRequest> catalogRequest = new AtomicReference<>();
+        AtomicReference<NodeCommandRequest> commandRequest = new AtomicReference<>();
+        AtomicReference<SubscribeRequest> subscribeRequest = new AtomicReference<>();
+        node = baseBuilder(transport)
+                .catalogHandler(request -> {
+                    catalogRequest.set(request);
+                    return List.of(OperationDescriptor.builder("echo")
+                            .description("Echo text")
+                            .inputSchema(Map.of("type", "object"))
+                            .sideEffect("READ")
+                            .requiredActions(List.of("echo"))
+                            .build());
+                })
+                .commandHandler(request -> {
+                    commandRequest.set(request);
+                    return CommandReply.success(Map.of("ok", true));
+                })
+                .eventReplayHandler((request, sink) -> subscribeRequest.set(request))
+                .build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+        assertThat(node.connectionId()).isEqualTo(" conn 1 ");
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "catalog.request",
+                "requestId", " req 1 ",
+                "sourceRef", " caller ",
+                "connectionId", " conn 1 ",
+                "epoch", 1)));
+        awaitUntil("catalog handled", () -> catalogRequest.get() != null);
+        assertThat(catalogRequest.get().requestId()).isEqualTo(" req 1 ");
+        assertThat(catalogRequest.get().sourceRef()).isEqualTo(" caller ");
+        awaitUntil("catalog response sent", () -> transport.sentOfType("catalog.response").stream()
+                .anyMatch(sent -> " req 1 ".equals(sent.frame().get("requestId"))));
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "command",
+                "commandId", " cmd 1 ",
+                "correlationId", " corr 1 ",
+                "idempotencyKey", " idem 1 ",
+                "sourceRef", " source agent ",
+                "sourceAgentId", " src agent ",
+                "targetAgentId", " target agent ",
+                "operation", " echo ",
+                "args", Map.of("x", 1),
+                "headers", Map.of("h", " v "),
+                "connectionId", " conn 1 ",
+                "epoch", 1)));
+        awaitUntil("command handled", () -> commandRequest.get() != null);
+        NodeCommandRequest request = commandRequest.get();
+        assertThat(request.commandId()).isEqualTo(" cmd 1 ");
+        assertThat(request.correlationId()).isEqualTo(" corr 1 ");
+        assertThat(request.idempotencyKey()).isEqualTo(" idem 1 ");
+        assertThat(request.sourceRef()).isEqualTo(" source agent ");
+        assertThat(request.sourceAgentId()).isEqualTo(" src agent ");
+        assertThat(request.targetAgentId()).isEqualTo(" target agent ");
+        assertThat(request.operation()).isEqualTo(" echo ");
+        awaitUntil("command result sent", () -> transport.sentOfType("result").stream()
+                .anyMatch(sent -> " cmd 1 ".equals(sent.frame().get("commandId"))));
+        Map<String, Object> result = transport.sentOfType("result").get(0).frame();
+        assertThat(result).containsEntry("commandId", " cmd 1 ")
+                .containsEntry("correlationId", " corr 1 ");
+        Map<String, Object> ack = transport.sentOfType("ack").get(0).frame();
+        assertThat(ack).containsEntry("commandId", " cmd 1 ");
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "subscribe",
+                "subscriptionId", " sub 1 ",
+                "streamId", " stream 1 ",
+                "sinceSeq", 0,
+                "connectionId", " conn 1 ",
+                "epoch", 1)));
+        awaitUntil("subscribe handled", () -> subscribeRequest.get() != null);
+        assertThat(subscribeRequest.get().subscriptionId()).isEqualTo(" sub 1 ");
+        assertThat(subscribeRequest.get().streamId()).isEqualTo(" stream 1 ");
+        assertThat(subscribeRequest.get().connectionId()).isEqualTo(" conn 1 ");
+    }
+
+    @Test
+    void eventAckRequiresMatchingPendingSequenceAndCurrentConnection() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        node = baseBuilder(transport).build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        node.publish(StreamEvent.of("e1", "s1", 1, Map.of("n", 1)));
+        node.publish(StreamEvent.of("e2", "s1", 2, Map.of("n", 2)));
+        awaitUntil("two events sent", () -> transport.countOfType("event") == 2);
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "event_ack", "eventId", "e1", "streamId", "s1",
+                "connectionId", "conn-1", "epoch", 1)));
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "event_ack", "eventId", "e1", "streamId", "s1", "sequence", 0,
+                "connectionId", "conn-1", "epoch", 1)));
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "event_ack", "eventId", "e1", "streamId", "s1", "sequence", 2,
+                "connectionId", "conn-1", "epoch", 1)));
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "event_ack", "eventId", "missing", "streamId", "s1", "sequence", 1,
+                "connectionId", "conn-1", "epoch", 1)));
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "event_ack", "eventId", "e1", "streamId", "other", "sequence", 1,
+                "connectionId", "conn-1", "epoch", 1)));
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "event_ack", "eventId", "e1", "streamId", "s1", "sequence", 1,
+                "connectionId", "conn-old", "epoch", 99)));
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "event_ack", "eventId", "e1", "streamId", "s1", "sequence", 1)));
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "event_ack", "eventId", "e1", "streamId", "s1", "sequence", -1,
+                "connectionId", "conn-1", "epoch", 1)));
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "event_ack", "eventId", "e1", "streamId", "s1", "sequence", "abc",
+                "connectionId", "conn-1", "epoch", 1)));
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "event_ack", "eventId", "e1", "streamId", "s1", "sequence", 1.5,
+                "connectionId", "conn-1", "epoch", 1)));
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "event_ack", "eventId", "e2", "streamId", "s1", "sequence", 2.5,
+                "connectionId", "conn-1", "epoch", 1)));
+
+        transport.close(1013, "restart");
+        awaitUntil("reconnected", () -> transport.connections.size() == 2
+                && node.isEstablished() && node.epoch() == 2L);
+        awaitUntil("unacked events resent", () -> transport.countOfType("event") == 4);
+        List<String> resent = transport.sentOfType("event").subList(2, 4).stream()
+                .map(sent -> String.valueOf(sent.frame().get("eventId"))).toList();
+        assertThat(resent).containsExactly("e1", "e2");
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "event_ack", "eventId", "e1", "streamId", "s1", "sequence", 1,
+                "connectionId", "conn-2", "epoch", 2)));
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "event_ack", "eventId", "e1", "streamId", "s1", "sequence", 1,
+                "connectionId", "conn-2", "epoch", 2)));
+        transport.close(1013, "restart-again");
+        awaitUntil("reconnected again", () -> transport.connections.size() == 3
+                && node.isEstablished() && node.epoch() == 3L);
+        awaitUntil("only e2 resent", () -> transport.countOfType("event") == 5);
+        assertThat(transport.sentOfType("event").get(4).frame().get("eventId")).isEqualTo("e2");
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "subscribe", "subscriptionId", "sub-1", "streamId", "s1",
+                "sinceSeq", 0, "connectionId", "conn-3", "epoch", 3)));
+        awaitUntil("buffer replay after ack", () -> transport.sentOfType("event").stream()
+                .skip(5).anyMatch(sent -> "e1".equals(sent.frame().get("eventId"))));
+    }
+
+    @Test
+    void rejectsBlankRequiredIdentityFieldsAndHandlesEventErrors() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        AtomicInteger catalogCalls = new AtomicInteger();
+        List<CatalogRequest> catalogRequests = new java.util.concurrent.CopyOnWriteArrayList<>();
+        AtomicInteger commandCalls = new AtomicInteger();
+        AtomicInteger replayCalls = new AtomicInteger();
+        List<StreamEvent> erroredEvents = new java.util.concurrent.CopyOnWriteArrayList<>();
+        AtomicReference<LatticeException> erroredFailure = new AtomicReference<>();
+        node = baseBuilder(transport)
+                .catalogHandler(request -> {
+                    catalogCalls.incrementAndGet();
+                    catalogRequests.add(request);
+                    return List.of();
+                })
+                .commandHandler(request -> {
+                    commandCalls.incrementAndGet();
+                    return CommandReply.success();
+                })
+                .eventReplayHandler((request, sink) -> replayCalls.incrementAndGet())
+                .eventErrorHandler((event, failure) -> {
+                    erroredEvents.add(event);
+                    erroredFailure.set(failure);
+                })
+                .build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "catalog.request", "requestId", "   ",
+                "sourceRef", " caller ", "connectionId", "conn-1", "epoch", 1)));
+        awaitUntil("blank catalog request error", () -> transport.countOfType("error") == 1);
+        assertThat(transport.sentOfType("error").getLast().frame())
+                .containsEntry("code", "E_VALIDATION");
+        assertThat(catalogCalls.get()).isZero();
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "catalog.request", "requestId", "req-empty",
+                "sourceRef", "", "connectionId", "conn-1", "epoch", 1)));
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "catalog.request", "requestId", "req-space",
+                "sourceRef", "   ", "connectionId", "conn-1", "epoch", 1)));
+        awaitUntil("catalog sourceRef preserved", () -> catalogRequests.size() == 2);
+        assertThat(catalogRequests).anySatisfy(request -> {
+            assertThat(request.requestId()).isEqualTo("req-empty");
+            assertThat(request.sourceRef()).isEmpty();
+        });
+        assertThat(catalogRequests).anySatisfy(request -> {
+            assertThat(request.requestId()).isEqualTo("req-space");
+            assertThat(request.sourceRef()).isEqualTo("   ");
+        });
+
+        transport.pushLatest(JsonSupport.write(commandFrame("b-op", "   ", Map.of(), "conn-1", 1)));
+        awaitUntil("blank operation error", () -> transport.countOfType("error") == 2);
+        assertThat(transport.sentOfType("error").getLast().frame())
+                .containsEntry("code", "E_VALIDATION")
+                .containsEntry("commandId", "b-op");
+
+        transport.pushLatest(JsonSupport.write(commandFrame("   ", "echo", Map.of(), "conn-1", 1)));
+        awaitUntil("blank commandId error", () -> transport.countOfType("error") == 3);
+        assertThat(transport.sentOfType("error").getLast().frame())
+                .containsEntry("code", "E_VALIDATION")
+                .doesNotContainKey("commandId");
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "subscribe", "subscriptionId", "sub-blank",
+                "streamId", "   ", "sinceSeq", 0, "connectionId", "conn-1", "epoch", 1)));
+        awaitUntil("blank subscribe error", () -> transport.countOfType("error") == 4);
+        assertThat(transport.sentOfType("error").getLast().frame())
+                .containsEntry("code", "E_VALIDATION");
+        assertThat(replayCalls.get()).isZero();
+        assertThat(commandCalls.get()).isZero();
+        assertThat(transport.countOfType("ack")).isZero();
+        assertThat(transport.countOfType("result")).isZero();
+
+        node.publish(StreamEvent.of("e1", "s1", 1, Map.of("n", 1)));
+        awaitUntil("event sent", () -> transport.countOfType("event") == 1);
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "event_ack", "eventId", "   ", "streamId", "s1", "sequence", 1,
+                "connectionId", "conn-1", "epoch", 1)));
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "error", "frameType", "event", "eventId", "e1", "streamId", "s1",
+                "code", "E_REJECTED", "message", "rejected", "connectionId", "conn-1", "epoch", 1)));
+        awaitUntil("event error handled", () -> erroredEvents.size() == 1);
+        assertThat(erroredEvents.get(0).eventId()).isEqualTo("e1");
+        assertThat(erroredFailure.get().code()).isEqualTo("E_REJECTED");
+
+        transport.close(1013, "restart");
+        awaitUntil("reconnected", () -> transport.connections.size() == 2
+                && node.isEstablished() && node.epoch() == 2L);
+        sleep(80);
+        assertThat(transport.countOfType("event")).isEqualTo(1);
+    }
+
+    @Test
+    void unsentPendingEventAckIgnoredAndOldGenerationAckRejected() {
+        FakeTransport transport = new FakeTransport();
+        transport.onSend = sent -> {
+            if ("hello".equals(sent.type())) {
+                transport.push(transport.connections.get(sent.connectionIndex()), JsonSupport.write(mapOf(
+                        "v", 1, "type", "event_ack", "eventId", "e1", "streamId", "s1",
+                        "sequence", 1, "connectionId", "conn-1", "epoch", 1)));
+                replyHelloAck(transport, sent, 60_000, 180_000);
+            }
+        };
+        node = baseBuilder(transport).build();
+        node.publish(StreamEvent.of("e1", "s1", 1, Map.of("n", 1)));
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+        awaitUntil("pending event sent after handshake", () -> transport.countOfType("event") == 1);
+
+        transport.close(1013, "restart");
+        awaitUntil("reconnected", () -> transport.connections.size() == 2
+                && node.isEstablished() && node.epoch() == 2L);
+        awaitUntil("pending event resent", () -> transport.countOfType("event") == 2);
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "event_ack", "eventId", "e1", "streamId", "s1",
+                "sequence", 1, "connectionId", "conn-1", "epoch", 1)));
+        transport.close(1013, "restart-again");
+        awaitUntil("reconnected again", () -> transport.connections.size() == 3
+                && node.isEstablished() && node.epoch() == 3L);
+        awaitUntil("event resent after old-generation ack", () -> transport.countOfType("event") == 3);
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1, "type", "event_ack", "eventId", "e1", "streamId", "s1",
+                "sequence", 1, "connectionId", "conn-3", "epoch", 3)));
+        transport.close(1013, "restart-final");
+        awaitUntil("reconnected final", () -> transport.connections.size() == 4
+                && node.isEstablished() && node.epoch() == 4L);
+        sleep(80);
+        assertThat(transport.countOfType("event")).isEqualTo(3);
+    }
+
+    @Test
+    void helloAckBlankOrOversizedConnectionIdReconnects() {
+        FakeTransport transport = new FakeTransport();
+        transport.onSend = sent -> {
+            if ("hello".equals(sent.type())) {
+                int number = sent.connectionIndex() + 1;
+                String connectionId = switch (number) {
+                    case 1 -> "   ";
+                    case 2 -> "x".repeat(257);
+                    default -> "conn-" + number;
+                };
+                transport.push(transport.connections.get(sent.connectionIndex()), JsonSupport.write(mapOf(
+                        "v", 1,
+                        "type", "hello.ack",
+                        "connectionId", connectionId,
+                        "epoch", number,
+                        "heartbeatIntervalMs", 60_000,
+                        "heartbeatTimeoutMs", 180_000,
+                        "serverTime", "2026-01-01T00:00:00Z",
+                        "protocolVersion", "v1")));
+            }
+        };
+        node = baseBuilder(transport).build();
+        node.start();
+        awaitUntil("reconnected after invalid hello.ack", () -> transport.connections.size() >= 3
+                && node.isEstablished() && "conn-3".equals(node.connectionId()));
+    }
+
+    @Test
+    void resultOnlyAfterResultRunsOnceWhenResultSendFails() {
+        FakeTransport transport = new FakeTransport();
+        AtomicInteger callbacks = new AtomicInteger();
+        transport.onSend = sent -> {
+            switch (sent.type()) {
+                case "hello" -> replyHelloAck(transport, sent, 60_000, 180_000);
+                case "result" -> throw new IllegalStateException("write failed");
+                default -> {
+                }
+            }
+        };
+        node = baseBuilder(transport)
+                .commandHandler(new CommandHandler() {
+                    @Override
+                    public CommandDecision beforeAck(NodeCommandRequest request) {
+                        return CommandDecision.resultOnly(CommandReply.success(Map.of("ok", true))
+                                .withAfterResult(callbacks::incrementAndGet));
+                    }
+
+                    @Override
+                    public CommandReply handle(NodeCommandRequest request) {
+                        throw new AssertionError("handle must not be called");
+                    }
+                })
+                .build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        transport.pushLatest(JsonSupport.write(commandFrame("cmd-1", "op", Map.of(), "conn-1", 1)));
+        awaitUntil("result-only callback ran after send failure", () -> callbacks.get() == 1);
+        sleep(80);
+        assertThat(callbacks.get()).isEqualTo(1);
+        assertThat(transport.countOfType("result")).isEqualTo(1);
+        assertThat(transport.countOfType("ack")).isZero();
+    }
+
+    @Test
+    void commandPreAckDecisionsControlAckResultAndCallbacks() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        AtomicInteger handleCalls = new AtomicInteger();
+        AtomicInteger afterCalls = new AtomicInteger();
+        node = baseBuilder(transport)
+                .commandHandler(new CommandHandler() {
+                    @Override
+                    public CommandDecision beforeAck(NodeCommandRequest request) {
+                        return switch (request.operation()) {
+                            case "ack-only" -> CommandDecision.ackOnly();
+                            case "result-only" -> CommandDecision.resultOnly(
+                                    CommandReply.success(Map.of("cached", true))
+                                            .withAfterResult(afterCalls::incrementAndGet));
+                            case "result-fail" -> CommandDecision.resultOnly(
+                                    CommandReply.failure("E_CACHED", "cached failure"));
+                            case "result-huge" -> CommandDecision.resultOnly(
+                                    CommandReply.success(Map.of("blob", "x".repeat(300_000)))
+                                            .withAfterResult(afterCalls::incrementAndGet));
+                            case "before-throw" -> throw new IllegalStateException("boom");
+                            case "before-null" -> {
+                                yield null;
+                            }
+                            default -> CommandDecision.ackAndHandle();
+                        };
+                    }
+
+                    @Override
+                    public CommandReply handle(NodeCommandRequest request) {
+                        handleCalls.incrementAndGet();
+                        return CommandReply.success(Map.of("echo", request.args().get("x")))
+                                .withAfterResult(afterCalls::incrementAndGet);
+                    }
+                })
+                .build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        transport.pushLatest(JsonSupport.write(commandFrame("c1", "ack-only", Map.of(), "conn-1", 1)));
+        awaitUntil("ack only sent", () -> transport.countOfType("ack") == 1);
+        sleep(80);
+        assertThat(transport.countOfType("result")).isZero();
+        assertThat(handleCalls.get()).isZero();
+        assertThat(afterCalls.get()).isZero();
+
+        transport.pushLatest(JsonSupport.write(commandFrame("c2", "result-only", Map.of(), "conn-1", 1)));
+        awaitUntil("result only sent", () -> transport.countOfType("result") == 1);
+        assertThat(transport.countOfType("ack")).isEqualTo(1);
+        Map<String, Object> cached = resultFrameFor(transport, "c2");
+        assertThat(cached).doesNotContainKey("error");
+        assertThat(cached.get("result")).isEqualTo(Map.of("cached", true));
+        assertThat(handleCalls.get()).isZero();
+        assertThat(afterCalls.get()).isEqualTo(1);
+
+        transport.pushLatest(JsonSupport.write(commandFrame("c3", "result-fail", Map.of(), "conn-1", 1)));
+        awaitUntil("result failure sent", () -> transport.countOfType("result") == 2);
+        assertThat(transport.countOfType("ack")).isEqualTo(1);
+        Map<String, Object> failure = resultFrameFor(transport, "c3");
+        assertThat(failure.get("error")).isEqualTo(Map.of(
+                "code", "E_CACHED", "message", "cached failure", "retryable", false));
+        assertThat(handleCalls.get()).isZero();
+        assertThat(afterCalls.get()).isEqualTo(1);
+
+        transport.pushLatest(JsonSupport.write(commandFrame("c4", "echo", Map.of("x", "hi"), "conn-1", 1)));
+        awaitUntil("normal result sent", () -> transport.countOfType("result") == 3);
+        assertThat(transport.countOfType("ack")).isEqualTo(2);
+        Map<String, Object> normal = resultFrameFor(transport, "c4");
+        assertThat(normal.get("result")).isEqualTo(Map.of("echo", "hi"));
+        assertThat(handleCalls.get()).isEqualTo(1);
+        assertThat(afterCalls.get()).isEqualTo(2);
+
+        transport.pushLatest(JsonSupport.write(commandFrame("c5", "before-throw", Map.of(), "conn-1", 1)));
+        awaitUntil("beforeAck exception result", () -> transport.countOfType("result") == 4);
+        Map<String, Object> thrown = resultFrameFor(transport, "c5");
+        assertThat(thrown.get("error")).isEqualTo(Map.of(
+                "code", "E_INTERNAL", "message", "command handler failed", "retryable", false));
+        assertThat(handleCalls.get()).isEqualTo(1);
+        assertThat(afterCalls.get()).isEqualTo(2);
+
+        transport.pushLatest(JsonSupport.write(commandFrame("c6", "before-null", Map.of(), "conn-1", 1)));
+        awaitUntil("beforeAck null result", () -> transport.countOfType("result") == 5);
+        Map<String, Object> nullDecision = resultFrameFor(transport, "c6");
+        assertThat(nullDecision.get("error")).isEqualTo(Map.of(
+                "code", "E_INTERNAL", "message", "command handler failed", "retryable", false));
+        assertThat(handleCalls.get()).isEqualTo(1);
+        assertThat(afterCalls.get()).isEqualTo(2);
+
+        transport.pushLatest(JsonSupport.write(commandFrame("c7", "result-huge", Map.of(), "conn-1", 1)));
+        awaitUntil("oversized result replacement", () -> transport.countOfType("result") == 6);
+        Map<String, Object> huge = resultFrameFor(transport, "c7");
+        assertThat(huge.get("error")).isEqualTo(Map.of(
+                "code", "E_VALIDATION",
+                "message", "command result exceeds max frame size",
+                "retryable", false));
+        assertThat(afterCalls.get()).isEqualTo(3);
+    }
+
+    @Test
+    void rejectsMalformedCommandFramesWithErrorAndNoAck() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        AtomicInteger handleCalls = new AtomicInteger();
+        node = baseBuilder(transport)
+                .commandHandler(request -> {
+                    handleCalls.incrementAndGet();
+                    return CommandReply.success(Map.of("ok", true));
+                })
+                .build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        Map<String, Object> missingConnection = commandFrame("m-conn", "echo", Map.of(), "conn-1", 1);
+        missingConnection.remove("connectionId");
+        missingConnection.remove("epoch");
+        missingConnection.put("correlationId", "corr-m-conn");
+        transport.pushLatest(JsonSupport.write(missingConnection));
+        assertThat(transport.sentOfType("error").getLast().frame())
+                .containsEntry("code", "E_VALIDATION")
+                .containsEntry("commandId", "m-conn")
+                .containsEntry("correlationId", "corr-m-conn");
+
+        transport.pushLatest(JsonSupport.write(commandFrame("m-stale", "echo", Map.of(), "conn-1", 99)));
+        assertThat(transport.sentOfType("error").getLast().frame())
+                .containsEntry("code", "E_CONFLICT")
+                .containsEntry("commandId", "m-stale");
+
+        Map<String, Object> missingCommandId = commandFrame("m-missing-id", "echo", Map.of(), "conn-1", 1);
+        missingCommandId.remove("commandId");
+        transport.pushLatest(JsonSupport.write(missingCommandId));
+        assertThat(transport.sentOfType("error").getLast().frame())
+                .containsEntry("code", "E_VALIDATION")
+                .doesNotContainKey("commandId");
+
+        Map<String, Object> missingOperation = commandFrame("m-op", "echo", Map.of(), "conn-1", 1);
+        missingOperation.remove("operation");
+        transport.pushLatest(JsonSupport.write(missingOperation));
+        assertThat(transport.sentOfType("error").getLast().frame())
+                .containsEntry("code", "E_VALIDATION")
+                .containsEntry("commandId", "m-op");
+
+        Map<String, Object> missingArgs = commandFrame("m-args", "echo", Map.of(), "conn-1", 1);
+        missingArgs.remove("args");
+        transport.pushLatest(JsonSupport.write(missingArgs));
+        assertThat(transport.sentOfType("error").getLast().frame())
+                .containsEntry("code", "E_VALIDATION")
+                .containsEntry("commandId", "m-args");
+
+        Map<String, Object> badArgs = commandFrame("m-bad-args", "echo", Map.of(), "conn-1", 1);
+        badArgs.put("args", List.of("not-object"));
+        transport.pushLatest(JsonSupport.write(badArgs));
+        assertThat(transport.sentOfType("error").getLast().frame())
+                .containsEntry("code", "E_VALIDATION")
+                .containsEntry("commandId", "m-bad-args");
+
+        Map<String, Object> badHeaders = commandFrame("m-headers", "echo", Map.of(), "conn-1", 1);
+        badHeaders.put("headers", "not-object");
+        transport.pushLatest(JsonSupport.write(badHeaders));
+        assertThat(transport.sentOfType("error").getLast().frame())
+                .containsEntry("code", "E_VALIDATION")
+                .containsEntry("commandId", "m-headers");
+
+        Map<String, Object> badDeadline = commandFrame("m-deadline", "echo", Map.of(), "conn-1", 1);
+        badDeadline.put("deadlineAt", "not-an-instant");
+        transport.pushLatest(JsonSupport.write(badDeadline));
+        assertThat(transport.sentOfType("error").getLast().frame())
+                .containsEntry("code", "E_VALIDATION")
+                .containsEntry("commandId", "m-deadline");
+
+        Map<String, Object> spacedDeadline = commandFrame("m-deadline-space", "echo", Map.of(), "conn-1", 1);
+        spacedDeadline.put("deadlineAt", " 2026-01-01T00:00:00Z ");
+        transport.pushLatest(JsonSupport.write(spacedDeadline));
+        assertThat(transport.sentOfType("error").getLast().frame())
+                .containsEntry("code", "E_VALIDATION")
+                .containsEntry("commandId", "m-deadline-space");
+
+        Map<String, Object> longCommand = commandFrame("x".repeat(257), "echo", Map.of(), "conn-1", 1);
+        longCommand.put("correlationId", "corr-ok");
+        transport.pushLatest(JsonSupport.write(longCommand));
+        Map<String, Object> longCommandError = transport.sentOfType("error").getLast().frame();
+        assertThat(longCommandError)
+                .containsEntry("code", "E_VALIDATION")
+                .containsEntry("correlationId", "corr-ok")
+                .doesNotContainKey("commandId");
+
+        Map<String, Object> longCorrelation = commandFrame("m-corr", "echo", Map.of(), "conn-1", 1);
+        longCorrelation.put("correlationId", "c".repeat(257));
+        transport.pushLatest(JsonSupport.write(longCorrelation));
+        Map<String, Object> longCorrelationError = transport.sentOfType("error").getLast().frame();
+        assertThat(longCorrelationError)
+                .containsEntry("code", "E_VALIDATION")
+                .containsEntry("commandId", "m-corr")
+                .doesNotContainKey("correlationId");
+
+        Map<String, Object> blankConnection = commandFrame("m-blank-conn", "echo", Map.of(), "conn-1", 1);
+        blankConnection.put("connectionId", "   ");
+        transport.pushLatest(JsonSupport.write(blankConnection));
+        assertThat(transport.sentOfType("error").getLast().frame())
+                .containsEntry("code", "E_VALIDATION")
+                .containsEntry("commandId", "m-blank-conn");
+
+        Map<String, Object> nonStringConnection = commandFrame("m-type-conn", "echo", Map.of(), "conn-1", 1);
+        nonStringConnection.put("connectionId", 123);
+        transport.pushLatest(JsonSupport.write(nonStringConnection));
+        assertThat(transport.sentOfType("error").getLast().frame())
+                .containsEntry("code", "E_VALIDATION")
+                .containsEntry("commandId", "m-type-conn");
+
+        Map<String, Object> stringEpoch = commandFrame("m-string-epoch", "echo", Map.of(), "conn-1", 1);
+        stringEpoch.put("epoch", "1");
+        transport.pushLatest(JsonSupport.write(stringEpoch));
+        assertThat(transport.sentOfType("error").getLast().frame())
+                .containsEntry("code", "E_VALIDATION")
+                .containsEntry("commandId", "m-string-epoch");
+
+        Map<String, Object> zeroEpoch = commandFrame("m-zero-epoch", "echo", Map.of(), "conn-1", 1);
+        zeroEpoch.put("epoch", 0);
+        transport.pushLatest(JsonSupport.write(zeroEpoch));
+        assertThat(transport.sentOfType("error").getLast().frame())
+                .containsEntry("code", "E_VALIDATION")
+                .containsEntry("commandId", "m-zero-epoch");
+
+        Map<String, Object> fractionalEpoch = commandFrame("m-frac-epoch", "echo", Map.of(), "conn-1", 1);
+        fractionalEpoch.put("epoch", 1.5);
+        transport.pushLatest(JsonSupport.write(fractionalEpoch));
+        assertThat(transport.sentOfType("error").getLast().frame())
+                .containsEntry("code", "E_VALIDATION")
+                .containsEntry("commandId", "m-frac-epoch");
+
+        Map<String, Object> nullArgs = commandFrame("m-null-args", "echo", Map.of(), "conn-1", 1);
+        nullArgs.put("args", null);
+        transport.pushLatest(JsonSupport.write(nullArgs));
+        assertThat(transport.sentOfType("error").getLast().frame())
+                .containsEntry("code", "E_VALIDATION")
+                .containsEntry("commandId", "m-null-args");
+
+        Map<String, Object> nonStringOperation = commandFrame("m-op-type", "echo", Map.of(), "conn-1", 1);
+        nonStringOperation.put("operation", 123);
+        transport.pushLatest(JsonSupport.write(nonStringOperation));
+        assertThat(transport.sentOfType("error").getLast().frame())
+                .containsEntry("code", "E_VALIDATION")
+                .containsEntry("commandId", "m-op-type");
+
+        Map<String, Object> nonStringCommandId = commandFrame("m-id-type", "echo", Map.of(), "conn-1", 1);
+        nonStringCommandId.put("commandId", 123);
+        transport.pushLatest(JsonSupport.write(nonStringCommandId));
+        assertThat(transport.sentOfType("error").getLast().frame())
+                .containsEntry("code", "E_VALIDATION")
+                .doesNotContainKey("commandId");
+
+        Map<String, Object> blankLongCorrelation =
+                commandFrame("m-blank-corr", "echo", Map.of(), "conn-1", 1);
+        blankLongCorrelation.put("correlationId", " ".repeat(257));
+        transport.pushLatest(JsonSupport.write(blankLongCorrelation));
+        assertThat(transport.sentOfType("error").getLast().frame())
+                .containsEntry("code", "E_VALIDATION")
+                .containsEntry("commandId", "m-blank-corr")
+                .doesNotContainKey("correlationId");
+
+        Map<String, Object> numericDeadline = commandFrame("m-deadline-type", "echo", Map.of(), "conn-1", 1);
+        numericDeadline.put("deadlineAt", 123);
+        transport.pushLatest(JsonSupport.write(numericDeadline));
+        assertThat(transport.sentOfType("error").getLast().frame())
+                .containsEntry("code", "E_VALIDATION")
+                .containsEntry("commandId", "m-deadline-type");
+
+        assertThat(transport.countOfType("error")).isEqualTo(21);
+        assertThat(transport.countOfType("ack")).isZero();
+        assertThat(transport.countOfType("result")).isZero();
+        assertThat(handleCalls.get()).isZero();
+        assertThat(transport.sentOfType("error")).allSatisfy(error -> {
+            assertThat(error.frame())
+                    .containsEntry("v", 1)
+                    .containsEntry("type", "error")
+                    .containsEntry("retryable", false)
+                    .containsEntry("connectionId", "conn-1")
+                    .containsEntry("epoch", 1)
+                    .doesNotContainKey("token")
+                    .containsKey("message");
+            assertThat((String) error.frame().get("message")).isNotBlank();
+            assertThat(JsonSupport.write(error.frame())).doesNotContain("token", "secret");
+        });
+
+        transport.pushLatest(JsonSupport.write(commandFrame("m-valid", "echo", Map.of(), "conn-1", 1)));
+        awaitUntil("valid command processed", () -> transport.countOfType("result") == 1);
+        assertThat(transport.countOfType("ack")).isEqualTo(1);
+        assertThat(handleCalls.get()).isEqualTo(1);
+    }
+
+    private static Map<String, Object> commandFrame(String commandId, String operation,
+                                                    Map<String, Object> args,
+                                                    String conn, long epoch) {
+        return mapOf(
+                "v", 1,
+                "type", "command",
+                "commandId", commandId,
+                "correlationId", "corr-" + commandId,
+                "targetAgentId", "agent-1",
+                "operation", operation,
+                "args", args,
+                "headers", Map.of(),
+                "connectionId", conn,
+                "epoch", epoch);
+    }
+
+    private static Map<String, Object> resultFrameFor(FakeTransport transport, String commandId) {
+        return transport.sentOfType("result").stream()
+                .map(FakeTransport.Sent::frame)
+                .filter(frame -> commandId.equals(frame.get("commandId")))
+                .findFirst()
+                .orElseThrow();
     }
 
     private static LatticeNode.Builder baseBuilder(FakeTransport transport) {

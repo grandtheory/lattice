@@ -76,6 +76,26 @@ class CommandServiceTest {
     }
 
     @Test
+    void ackOnlyCommandStaysAckedUntilDeadlineSweep() {
+        CommandResult accepted = service.submitAsync(new CommandRequest("agent-b", "op.create",
+                Map.of(), Map.of(), "idem-1", "corr-1", NOW.plusSeconds(1)),
+                "executor-a", "agent-a", "WSS");
+        AgentCommand routed = store.findById(accepted.commandId()).orElseThrow();
+        service.onAck("agent-b", routed.connectionId(), routed.epoch(), routed.commandId());
+        assertThat(store.findById(routed.commandId()).orElseThrow().status())
+                .isEqualTo(CommandStatus.ACKED);
+
+        Instant laterTime = NOW.plusSeconds(2);
+        CommandService later = new CommandService(directory, store, transport,
+                new AuditService(auditStore, Clock.fixed(laterTime, ZoneOffset.UTC)),
+                Clock.fixed(laterTime, ZoneOffset.UTC), Duration.ofSeconds(5));
+        assertThat(later.sweepExpired()).isEqualTo(1);
+        AgentCommand expired = store.findById(routed.commandId()).orElseThrow();
+        assertThat(expired.status()).isEqualTo(CommandStatus.UNKNOWN);
+        assertThat(expired.errorCode()).isEqualTo("E_UNKNOWN");
+    }
+
+    @Test
     void idempotencyReturnsDuplicateAndDoesNotSendAgain() {
         CommandRequest request = new CommandRequest("agent-b", "op.create", Map.of("x", 1), Map.of(),
                 "idem-1", "corr-1", null);

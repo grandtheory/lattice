@@ -1,5 +1,6 @@
 package cn.grandtheory.lattice.server.service.adapter.gateway;
 
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
@@ -80,7 +81,7 @@ public final class GatewayFrameCodec {
     public static Long longValue(Map<String, Object> frame, String key) {
         Object value = frame.get(key);
         if (value instanceof Number number) {
-            return number.longValue();
+            return integralLongValue(number);
         }
         if (value instanceof String string && !string.isBlank()) {
             try {
@@ -90,6 +91,18 @@ public final class GatewayFrameCodec {
             }
         }
         return null;
+    }
+
+    private static Long integralLongValue(Number number) {
+        if (number instanceof Byte || number instanceof Short
+                || number instanceof Integer || number instanceof Long) {
+            return number.longValue();
+        }
+        try {
+            return new BigDecimal(number.toString()).longValueExact();
+        } catch (NumberFormatException | ArithmeticException invalid) {
+            return null;
+        }
     }
 
     public static Boolean boolValue(Map<String, Object> frame, String key, Boolean fallback) {

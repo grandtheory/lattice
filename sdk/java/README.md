@@ -1,4 +1,4 @@
-# Lattice Java SDK (v1.1.0)
+# Lattice Java SDK (v1.2.0)
 
 Java SDK for the Lattice Agent Network protocol. It provides two client modes over the
 same protocol version:
@@ -18,9 +18,20 @@ business concepts.
 | --- | --- | --- | --- |
 | 1.0.x | `/api/v1` | `v1` | `v1` |
 | 1.1.x | `/api/v1` | `v1` | `v1` |
+| 1.2.x | `/api/v1` | `v1` | `v1` |
 
 1.1.x is backward compatible with 1.0.x and adds application-managed subscribe replay
-and `CommandReply.withAfterResult`. No protocol or server changes are required.
+and `CommandReply.withAfterResult`. 1.2.x is backward compatible with 1.1.x for
+existing handlers and Caller clients, and adds protocol-field fidelity, strict
+`event_ack` validation, pre-ack command decisions (`CommandDecision` /
+`CommandHandler.beforeAck`), and complete malformed-command frame validation (with
+matching server handling of command-level `error` frames). No protocol version or
+frame-shape changes are required. Note: all integer-typed numeric fields now require a
+mathematical integer JSON number; non-zero fractional numbers (for example `1.5`) are
+rejected instead of truncated (`1.0` is equivalent to `1`). Command frames additionally
+require `epoch` to be a JSON number `>= 1` (numeric strings are rejected as
+`E_VALIDATION`, matching the earlier Moss v44 node contract); other frames still accept
+numeric strings where previously supported.
 
 HTTP endpoints are prefixed with `/api/v1`. The Gateway WebSocket path
 (`/ws/agent-gateway`) is stable; versioning is negotiated inside the handshake:
@@ -48,8 +59,47 @@ mvn -B -ntp -f sdk/java/pom.xml test
 mvn -B -ntp -f sdk/java/pom.xml package
 ```
 
-Published coordinates are `cn.grandtheory:lattice-sdk`. The version is
-currently `1.1.0-SNAPSHOT`; install locally with `mvn -f sdk/java/pom.xml install`.
+Release coordinates are `cn.grandtheory:lattice-sdk:1.2.0`. Install locally with
+`mvn -f sdk/java/pom.xml install`, or consume from GitHub Packages after the post-merge
+manual release (see below).
+
+### GitHub Packages
+
+After merge, the `1.2.0` SDK is published by the manual `Publish SDK` GitHub Actions
+workflow to `https://maven.pkg.github.com/grandtheory/lattice` (`id: github`). Reading
+packages requires authentication with a token that has `read:packages` (for example a
+GitHub fine-grained or classic personal access token; never commit it):
+
+```xml
+<!-- ~/.m2/settings.xml -->
+<settings>
+  <servers>
+    <server>
+      <id>github</id>
+      <username>YOUR_GITHUB_USERNAME</username>
+      <password>YOUR_GITHUB_TOKEN</password>
+    </server>
+  </servers>
+</settings>
+```
+
+Add the repository to the consuming project's `pom.xml` (or a profile in
+`settings.xml`):
+
+```xml
+<repositories>
+  <repository>
+    <id>github</id>
+    <url>https://maven.pkg.github.com/grandtheory/lattice</url>
+  </repository>
+</repositories>
+
+<dependency>
+  <groupId>cn.grandtheory</groupId>
+  <artifactId>lattice-sdk</artifactId>
+  <version>1.2.0</version>
+</dependency>
+```
 
 ## Caller mode
 
@@ -97,7 +147,7 @@ try (EventSubscription subscription = client.streamEvents(
 
 `relatedAgents` resolves active `PEER` relations to descriptors via `GET /api/v1/agents/{id}`.
 Relation create/revoke and other `/api/v1/admin/**` operations are intentionally not
-part of the SDK (1.1.x).
+part of the SDK (1.2.x).
 
 ## Node mode
 
@@ -159,16 +209,42 @@ What `LatticeNode` handles:
   node permanently, and fatal hello errors (`E_UNAUTHORIZED`, `E_NOT_FOUND`,
   `E_UNSUPPORTED`) are treated as fatal even when the following close frame races with
   the error frame.
+- Inbound protocol identity/identifier fields (`sourceRef`, `commandId`,
+  `correlationId`, `operation`, `idempotencyKey`, `requestId`, `subscriptionId`,
+  `streamId`, `eventId`, `hello.ack.connectionId`, agent ids) are preserved verbatim
+  without `trim()`; required fields reject blank values, while non-blank values keep
+  leading/trailing whitespace. `CatalogRequest.sourceRef()` preserves the raw top-level
+  string (including empty/blank values) for policy decisions.
 - `catalog.request` → `catalog.response` (`catalogHandler` runs on a worker thread).
   Catalog envelope validation runs in both `PROTOCOL` and `STRICT` modes; invalid or
   oversized catalogs return a `catalog.response` carrying `error` (`code = E_VALIDATION`).
 - `command` → `ack` then `result` (`commandHandler` failures become `error` +
-  `result.error`; a missing handler replies `E_UNSUPPORTED`). Commands rejected by the
-  node before handling are answered with `ack` `accepted: false` so the server fails
-  them as `E_REJECTED`; oversized results are replaced by a small `E_VALIDATION` failure.
+  `result.error`; a missing handler replies `E_UNSUPPORTED`). Commands may choose a
+  pre-ack decision via `CommandHandler.beforeAck` (`ACK_AND_HANDLE` default,
+  `RESULT_ONLY`, or `ACK_ONLY`; see below). Frame validation runs before any ack:
+  missing/invalid `connectionId` (must be a non-blank string) or `epoch` (must be a
+  JSON integer-valued number `>= 1`, non-zero fractional or numeric-string values are
+  invalid) returns
+  `error` `E_VALIDATION`, stale connection/epoch returns `error` `E_CONFLICT`;
+  missing/invalid `operation`, missing or non-object `args`, invalid `headers`,
+  `commandId`/`correlationId` longer than 256 characters (raw length, including blank),
+  or invalid `deadlineAt` returns `error` `E_VALIDATION` (no ack, no execution, no
+  handler call). Error frames echo `correlationId`/`commandId` only when non-blank and
+  within 256 characters. Oversized results are replaced by a small
+  `E_VALIDATION` failure. The server treats a command-level `error` frame from an agent
+  (with matching `connectionId`/`epoch`; `frameType` absent or `command` /
+  `command.request`) as the failed result for the routed, matching non-terminal command;
+  frames with missing/stale connection fields or another `frameType` are ignored.
 - `event` publish with per-stream strictly increasing `sequence`; concurrent publishes
   are serialized in buffer order. Pending and replay state is scoped by
-  `(streamId, eventId)` and `event_ack` only clears the matching stream. Duplicate
+  `(streamId, eventId)`. `event_ack` is accepted only when it carries a positive
+  integer `sequence` (non-zero fractional JSON numbers such as `1.5` are rejected as
+  invalid; `1.0` is equivalent to `1`)
+  matching the pending event, the pending event was sent (or is in-flight) on the
+  current connection generation, and connection/epoch are current;
+  missing/zero/non-integer/mismatched/unknown/stale/unsent acks are ignored without
+  clearing pending or the replay buffer; a valid ack clears only pending and does not
+  clear the replay buffer. Duplicate
   `eventId` reuse within the dedup window (at least the server's 10,000-event window per
   stream) is rejected. Unacknowledged events are kept and resent after reconnect, and
   `subscribe` replays buffered events with `sequence > sinceSeq`. The replay buffer is
@@ -206,6 +282,48 @@ What `LatticeNode` handles:
   serialized `command.request` (including 1 KiB relay headroom) and returns a failed
   future with `IllegalArgumentException` when the arguments are too large or not
   serializable.
+
+### Pre-ack command decisions (1.2.0)
+
+`CommandHandler` keeps its single abstract method `handle(NodeCommandRequest)` and gains
+a default `beforeAck(NodeCommandRequest)` method. Existing lambdas and classes are
+unchanged and keep the default `ack → handle → result → afterResult` behavior.
+Override `beforeAck` to decide before any ack is sent:
+
+```java
+CommandHandler handler = new CommandHandler() {
+    @Override
+    public CommandDecision beforeAck(NodeCommandRequest request) {
+        Cached cached = cache.find(request.commandId());
+        if (cached != null && cached.matches(request.operation(), request.sourceRef())) {
+            return CommandDecision.resultOnly(cached.reply()); // no ack for terminal replay
+        }
+        if (inFlight.contains(request.commandId())) {
+            return CommandDecision.ackOnly(); // ack only, no second execution/result
+        }
+        return CommandDecision.ackAndHandle(); // default: ack then handle then result
+    }
+
+    @Override
+    public CommandReply handle(NodeCommandRequest request) {
+        return CommandReply.success(execute(request));
+    }
+};
+```
+
+- `CommandDecision.ackAndHandle()`: send `ack accepted:true`, invoke `handle`, send
+  `result`, then run `afterResult` (if set); same as 1.0/1.1.
+- `CommandDecision.resultOnly(reply)`: send only `result` (no ack); oversized results
+  are replaced by a small `E_VALIDATION` failure; `reply.afterResult()` runs once after
+  the result send attempt (including failure/oversize), with exceptions logged.
+- `CommandDecision.ackOnly()`: send `ack accepted:true` only; do not call `handle`, do
+  not send a result, and do not run `afterResult`.
+- `beforeAck` returns an immutable `CommandDecision` and runs on the command worker
+  thread. If it throws or returns `null`, the SDK sends `ack accepted:true` followed by
+  an `E_INTERNAL` result and does not invoke `handle`. The SDK does not cache or dedupe
+  commands; applications own their idempotency cache/state.
+- `beforeAck` is called only after inbound command frame validation succeeds and never
+  for malformed frames (those receive an `error` frame without ack).
 
 ### Application-managed subscribe replay (1.1.0)
 
@@ -363,11 +481,12 @@ open failures are thrown from `streamEvents(...)`. The client `requestTimeout` (
 30s) bounds normal HTTP requests and the wait for SSE response headers; it does not
 close an established SSE stream.
 
-## Out of scope for 1.1.0
+## Out of scope for 1.2.0
 
 - Persisted event storage or database replay inside the SDK (provided by applications
   through `EventReplayHandler`)
-- Event acknowledgment or raw subscription lifecycle callbacks beyond the replay sink
+- Application-level event acknowledgment API or raw subscription lifecycle callbacks
+  beyond the replay sink (the SDK validates inbound `event_ack` frames internally)
 - Other language SDKs
 - MCP / CLI adapters on top of the SDK
 - Relation create/revoke, edge discovery, approval workflows (phase one topology is

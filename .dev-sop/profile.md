@@ -7,11 +7,11 @@
 
 | # | 声明 | 值 | 怎么验 | 人/机 |
 |---|---|---|---|---|
-| 1 | 交付单元 | 版本目录 `docs/versions/v1.1.0/`：`prd.md` / `technical-design.md` / `test-plan.md` | `test -f docs/versions/v1.1.0/prd.md && test -f docs/versions/v1.1.0/technical-design.md && test -f docs/versions/v1.1.0/test-plan.md` | 机 |
-| 2 | 文档位置 | 交付文档在 `docs/versions/v1.1.0/`；SDK 使用文档在 `sdk/java/README.md` | 路径存在 | 机 |
+| 1 | 交付单元 | 版本目录 `docs/versions/v1.2.0/`：`prd.md` / `technical-design.md` / `test-plan.md` | `test -f docs/versions/v1.2.0/prd.md && test -f docs/versions/v1.2.0/technical-design.md && test -f docs/versions/v1.2.0/test-plan.md` | 机 |
+| 2 | 文档位置 | 交付文档在 `docs/versions/v1.2.0/`；SDK 使用文档在 `sdk/java/README.md` | 路径存在 | 机 |
 | 3 | 验证命令 | `mvn -B -ntp -f sdk/java/pom.xml verify`；`mvn -B -ntp -f server/pom.xml verify` | 每条在仓库根可运行 | 机 |
 | 4 | 环境 | JDK 21+（CI 用 25）+ Maven 3.9+；SDK 测试不需要 Docker/数据库；server Testcontainers 用例需要可用 Docker（PostgreSQL 16） | `java -version`、`mvn -v`、`mvn -B -ntp -f sdk/java/pom.xml verify` 通过 | 人/机 |
-| 5 | 编号 | SDK SemVer，当前 `1.1.0-SNAPSHOT`；版本目录 `docs/versions/v1.1.0/`；无自动编号脚本 | `grep -q '<version>1.1.0-SNAPSHOT</version>' sdk/java/pom.xml && test -d docs/versions/v1.1.0` | 机 |
+| 5 | 编号 | SDK SemVer，当前 `1.2.0`；版本目录 `docs/versions/v1.2.0/`；无自动编号脚本 | `grep -q '<version>1.2.0</version>' sdk/java/pom.xml && test -d docs/versions/v1.2.0` | 机 |
 | 6 | 交付边界 | 开发到 CI 绿的 PR 为止；合并、打 tag、发布由所有者 | 绿 PR | 人 |
 
 ## 补充约定
