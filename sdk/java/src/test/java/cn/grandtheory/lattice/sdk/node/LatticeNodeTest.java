@@ -12,6 +12,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
@@ -25,6 +26,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 import cn.grandtheory.lattice.sdk.LatticeException;
+import cn.grandtheory.lattice.sdk.LatticeProtocol;
 import cn.grandtheory.lattice.sdk.auth.CredentialProvider;
 import cn.grandtheory.lattice.sdk.internal.JsonSupport;
 import cn.grandtheory.lattice.sdk.model.AgentProfile;
@@ -1356,6 +1358,797 @@ class LatticeNodeTest {
         assertThat(outcome.result()).containsEntry("early", true);
     }
 
+    @Test
+    void customEventReplayHandlerReplacesBufferReplay() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        List<SubscribeRequest> requests = new CopyOnWriteArrayList<>();
+        List<Boolean> outcomes = new CopyOnWriteArrayList<>();
+        node = baseBuilder(transport)
+                .eventReplayHandler((request, sink) -> {
+                    requests.add(request);
+                    if ("sub-1".equals(request.subscriptionId())) {
+                        outcomes.add(sink.send(StreamEvent.of("db-2", "s1", 2, Map.of("n", 2))));
+                        outcomes.add(sink.send(StreamEvent.of("db-3", "s1", 3, Map.of("n", 3))));
+                    }
+                })
+                .build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        node.publish(StreamEvent.of("live-1", "s1", 1, Map.of("n", 1)));
+        awaitUntil("live event sent", () -> transport.countOfType("event") == 1);
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "subscribe",
+                "subscriptionId", "sub-1",
+                "streamId", "s1",
+                "sinceSeq", 0,
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        awaitUntil("custom replay events sent",
+                () -> requests.size() == 1 && transport.countOfType("event") == 3);
+
+        assertThat(outcomes).containsExactly(true, true);
+        SubscribeRequest first = requests.get(0);
+        assertThat(first.subscriptionId()).isEqualTo("sub-1");
+        assertThat(first.streamId()).isEqualTo("s1");
+        assertThat(first.sinceSeq()).isZero();
+        assertThat(first.connectionId()).isEqualTo("conn-1");
+        assertThat(first.epoch()).isEqualTo(1L);
+        assertThat(first.raw())
+                .containsEntry("type", "subscribe")
+                .containsEntry("subscriptionId", "sub-1")
+                .containsEntry("streamId", "s1")
+                .containsEntry("connectionId", "conn-1")
+                .containsEntry("epoch", 1);
+        assertThat(((Number) first.raw().get("sinceSeq")).intValue()).isZero();
+        assertThatThrownBy(() -> first.raw().put("x", 1))
+                .isInstanceOf(UnsupportedOperationException.class);
+
+        List<FakeTransport.Sent> events = transport.sentOfType("event");
+        assertThat(events).hasSize(3);
+        assertThat(events.get(0).frame()).containsEntry("eventId", "live-1");
+        assertThat(events.get(1).frame())
+                .containsEntry("eventId", "db-2")
+                .containsEntry("streamId", "s1")
+                .containsEntry("sequence", 2)
+                .containsEntry("payload", Map.of("n", 2))
+                .containsEntry("connectionId", "conn-1")
+                .containsEntry("epoch", 1);
+        assertThat(events.get(2).frame())
+                .containsEntry("eventId", "db-3")
+                .containsEntry("streamId", "s1")
+                .containsEntry("sequence", 3)
+                .containsEntry("connectionId", "conn-1")
+                .containsEntry("epoch", 1);
+        assertThat(events.stream().map(sent -> sent.frame().get("eventId")))
+                .containsExactly("live-1", "db-2", "db-3");
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "subscribe",
+                "subscriptionId", "sub-2",
+                "streamId", "s2",
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        awaitUntil("second replay handler call", () -> requests.size() == 2);
+        SubscribeRequest second = requests.get(1);
+        assertThat(second.subscriptionId()).isEqualTo("sub-2");
+        assertThat(second.streamId()).isEqualTo("s2");
+        assertThat(second.sinceSeq()).isZero();
+        assertThat(second.raw()).doesNotContainKey("sinceSeq");
+    }
+
+    @Test
+    void eventReplaySinkValidatesAndRejectsInvalidEvents() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        List<String> outcomes = new CopyOnWriteArrayList<>();
+        CountDownLatch done = new CountDownLatch(1);
+        node = baseBuilder(transport)
+                .eventReplayHandler((request, sink) -> {
+                    outcomes.add(sendOutcome(sink, null));
+                    outcomes.add(sendOutcome(sink,
+                            StreamEvent.of("wrong-stream", "other", 1, Map.of())));
+                    outcomes.add(sendOutcome(sink,
+                            StreamEvent.of("cursor-1", "s1", 1, Map.of())));
+                    outcomes.add(sendOutcome(sink,
+                            StreamEvent.of("ok-2", "s1", 2, Map.of("n", 2))));
+                    outcomes.add(sendOutcome(sink,
+                            StreamEvent.of("dup-2", "s1", 2, Map.of("n", 99))));
+                    outcomes.add(sendOutcome(sink,
+                            StreamEvent.of("back-1", "s1", 1, Map.of())));
+                    outcomes.add(sendOutcome(sink,
+                            StreamEvent.of("bad-3", "s1", 3,
+                                    Map.of("bad", new UnserializablePayload()))));
+                    outcomes.add(sendOutcome(sink, StreamEvent.of("big-4", "s1", 4,
+                            Map.of("blob", "x".repeat(LatticeProtocol.MAX_FRAME_BYTES + 1024)))));
+                    outcomes.add(sendOutcome(sink,
+                            StreamEvent.of("ok-5", "s1", 5, Map.of("n", 5))));
+                    done.countDown();
+                })
+                .build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "subscribe",
+                "subscriptionId", "sub-invalid",
+                "streamId", "s1",
+                "sinceSeq", 1,
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        awaitLatch(done);
+
+        assertThat(outcomes).containsExactly(
+                "invalid", "invalid", "invalid", "sent", "invalid", "invalid",
+                "invalid", "invalid", "sent");
+        List<FakeTransport.Sent> events = transport.sentOfType("event");
+        assertThat(events).hasSize(2);
+        assertThat(events.get(0).frame())
+                .containsEntry("eventId", "ok-2")
+                .containsEntry("sequence", 2);
+        assertThat(events.get(1).frame())
+                .containsEntry("eventId", "ok-5")
+                .containsEntry("sequence", 5);
+        assertThat(transport.countOfType("error")).isZero();
+    }
+
+    @Test
+    void unsubscribeCancelsEventReplayAndRejectsLaterSends() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        AtomicReference<EventReplaySink> sinkRef = new AtomicReference<>();
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch finished = new CountDownLatch(1);
+        AtomicReference<String> outcomeAfterCancel = new AtomicReference<>();
+        node = baseBuilder(transport)
+                .eventReplayHandler((request, sink) -> {
+                    sinkRef.set(sink);
+                    started.countDown();
+                    awaitCancelled(sink);
+                    outcomeAfterCancel.set(sendOutcome(sink,
+                            StreamEvent.of("late", "s1", 2, Map.of())));
+                    finished.countDown();
+                })
+                .build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "subscribe",
+                "subscriptionId", "sub-u",
+                "streamId", "s1",
+                "sinceSeq", 1,
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        awaitLatch(started);
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "catalog.request",
+                "requestId", "req-while-replay-blocked",
+                "sourceRef", "caller-api",
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        awaitUntil("catalog response while replay handler is blocked",
+                () -> transport.countOfType("catalog.response") == 1);
+        assertThat(finished.getCount()).isEqualTo(1);
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "unsubscribe",
+                "subscriptionId", "sub-u",
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        awaitUntil("replay cancelled", () -> sinkRef.get().isCancelled());
+        String direct = sendOutcome(sinkRef.get(),
+                StreamEvent.of("late-direct", "s1", 3, Map.of()));
+        String cancelledNull = sendOutcome(sinkRef.get(), null);
+        String cancelledWrongStream = sendOutcome(sinkRef.get(),
+                StreamEvent.of("wrong", "other", 9, Map.of()));
+        String cancelledOversized = sendOutcome(sinkRef.get(),
+                StreamEvent.of("big", "s1", 9,
+                        Map.of("blob", "x".repeat(LatticeProtocol.MAX_FRAME_BYTES + 1024))));
+        awaitLatch(finished);
+
+        assertThat(direct).isEqualTo("cancelled");
+        assertThat(cancelledNull).isEqualTo("cancelled");
+        assertThat(cancelledWrongStream).isEqualTo("cancelled");
+        assertThat(cancelledOversized).isEqualTo("cancelled");
+        assertThat(outcomeAfterCancel.get()).isEqualTo("cancelled");
+        assertThat(transport.countOfType("event")).isZero();
+    }
+
+    @Test
+    void reconnectCancelsOldReplayAndNewSubscriptionUsesNewConnection() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        List<SubscribeRequest> requests = new CopyOnWriteArrayList<>();
+        AtomicInteger calls = new AtomicInteger();
+        AtomicReference<EventReplaySink> firstSink = new AtomicReference<>();
+        CountDownLatch firstStarted = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        CountDownLatch firstFinished = new CountDownLatch(1);
+        AtomicReference<String> oldLate = new AtomicReference<>();
+        AtomicReference<String> newSend = new AtomicReference<>();
+        node = baseBuilder(transport)
+                .eventReplayHandler((request, sink) -> {
+                    requests.add(request);
+                    if (calls.incrementAndGet() == 1) {
+                        firstSink.set(sink);
+                        firstStarted.countDown();
+                        awaitLatch(releaseFirst);
+                        oldLate.set(sendOutcome(sink,
+                                StreamEvent.of("old-late", "s1", 1, Map.of())));
+                        firstFinished.countDown();
+                    } else {
+                        newSend.set(sendOutcome(sink,
+                                StreamEvent.of("new-1", "s1", 1, Map.of("fresh", true))));
+                    }
+                })
+                .build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "subscribe",
+                "subscriptionId", "sub-old",
+                "streamId", "s1",
+                "sinceSeq", 0,
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        awaitLatch(firstStarted);
+
+        transport.connections.get(0).listener.onClose(1013, "gateway_restart");
+        awaitUntil("old replay cancelled", () -> firstSink.get().isCancelled());
+        releaseFirst.countDown();
+        awaitLatch(firstFinished);
+
+        awaitUntil("reconnected", () -> transport.connections.size() == 2
+                && node.isEstablished() && node.epoch() == 2L);
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "subscribe",
+                "subscriptionId", "sub-new",
+                "streamId", "s1",
+                "sinceSeq", 0,
+                "connectionId", "conn-2",
+                "epoch", 2)));
+        awaitUntil("new replay sent", () -> requests.size() == 2
+                && transport.countOfType("event") == 1);
+
+        assertThat(oldLate.get()).isEqualTo("cancelled");
+        assertThat(newSend.get()).isEqualTo("sent");
+        assertThat(requests.get(0).connectionId()).isEqualTo("conn-1");
+        assertThat(requests.get(0).epoch()).isEqualTo(1L);
+        assertThat(requests.get(1).connectionId()).isEqualTo("conn-2");
+        assertThat(requests.get(1).epoch()).isEqualTo(2L);
+        Map<String, Object> event = transport.sentOfType("event").get(0).frame();
+        assertThat(event)
+                .containsEntry("eventId", "new-1")
+                .containsEntry("streamId", "s1")
+                .containsEntry("sequence", 1)
+                .containsEntry("connectionId", "conn-2")
+                .containsEntry("epoch", 2);
+    }
+
+    @Test
+    void sameSubscriptionIdReplacementCancelsPreviousReplay() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        AtomicInteger calls = new AtomicInteger();
+        AtomicReference<EventReplaySink> firstSink = new AtomicReference<>();
+        CountDownLatch firstStarted = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        CountDownLatch firstFinished = new CountDownLatch(1);
+        AtomicReference<String> firstLate = new AtomicReference<>();
+        AtomicReference<String> secondOutcome = new AtomicReference<>();
+        node = baseBuilder(transport)
+                .eventReplayHandler((request, sink) -> {
+                    if (calls.incrementAndGet() == 1) {
+                        firstSink.set(sink);
+                        firstStarted.countDown();
+                        awaitLatch(releaseFirst);
+                        firstLate.set(sendOutcome(sink,
+                                StreamEvent.of("first-late", "s1", 1, Map.of())));
+                        firstFinished.countDown();
+                    } else {
+                        secondOutcome.set(sendOutcome(sink,
+                                StreamEvent.of("second-1", "s1", 1, Map.of("second", true))));
+                    }
+                })
+                .build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        Map<String, Object> subscribe = mapOf(
+                "v", 1,
+                "type", "subscribe",
+                "subscriptionId", "sub-same",
+                "streamId", "s1",
+                "sinceSeq", 0,
+                "connectionId", "conn-1",
+                "epoch", 1);
+        transport.pushLatest(JsonSupport.write(subscribe));
+        awaitLatch(firstStarted);
+        transport.pushLatest(JsonSupport.write(subscribe));
+        awaitUntil("replacement replay sends", () -> firstSink.get().isCancelled()
+                && secondOutcome.get() != null && transport.countOfType("event") == 1);
+        releaseFirst.countDown();
+        awaitLatch(firstFinished);
+
+        assertThat(firstLate.get()).isEqualTo("cancelled");
+        assertThat(secondOutcome.get()).isEqualTo("sent");
+        List<FakeTransport.Sent> events = transport.sentOfType("event");
+        assertThat(events).hasSize(1);
+        assertThat(events.get(0).frame())
+                .containsEntry("eventId", "second-1")
+                .containsEntry("streamId", "s1");
+    }
+
+    @Test
+    void fatalCloseCancelsEventReplay() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        AtomicReference<EventReplaySink> sinkRef = new AtomicReference<>();
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch finished = new CountDownLatch(1);
+        AtomicReference<String> lateOutcome = new AtomicReference<>();
+        node = baseBuilder(transport)
+                .eventReplayHandler((request, sink) -> {
+                    sinkRef.set(sink);
+                    started.countDown();
+                    awaitCancelled(sink);
+                    lateOutcome.set(sendOutcome(sink,
+                            StreamEvent.of("late-fatal", "s1", 1, Map.of())));
+                    finished.countDown();
+                })
+                .build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "subscribe",
+                "subscriptionId", "sub-fatal",
+                "streamId", "s1",
+                "sinceSeq", 0,
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        awaitLatch(started);
+
+        transport.connections.get(0).listener.onClose(4401, "UNAUTHORIZED");
+        awaitUntil("replay cancelled on fatal close", () -> sinkRef.get().isCancelled());
+        awaitLatch(finished);
+
+        assertThat(lateOutcome.get()).isEqualTo("cancelled");
+        assertThat(transport.countOfType("event")).isZero();
+        assertThat(node.state()).isEqualTo(NodeState.STOPPED);
+    }
+
+    @Test
+    void sinkIsCancelledAfterReplayHandlerReturns() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        AtomicReference<EventReplaySink> sinkRef = new AtomicReference<>();
+        node = baseBuilder(transport)
+                .eventReplayHandler((request, sink) -> sinkRef.set(sink))
+                .build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "subscribe",
+                "subscriptionId", "sub-return",
+                "streamId", "s1",
+                "sinceSeq", 0,
+                "connectionId", "conn-1",
+                "epoch", 1)));
+
+        awaitUntil("handler captured sink", () -> sinkRef.get() != null);
+        awaitUntil("sink cancelled after handler returned", () -> sinkRef.get().isCancelled());
+        assertThat(sendOutcome(sinkRef.get(),
+                StreamEvent.of("late-return", "s1", 1, Map.of()))).isEqualTo("cancelled");
+        assertThat(transport.countOfType("event")).isZero();
+    }
+
+    @Test
+    void invalidSubscribeDoesNotInvokeReplayHandler() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        AtomicInteger calls = new AtomicInteger();
+        node = baseBuilder(transport)
+                .eventReplayHandler((request, sink) -> calls.incrementAndGet())
+                .build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "subscribe",
+                "subscriptionId", "sub-missing-stream",
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "subscribe",
+                "subscriptionId", "sub-negative",
+                "streamId", "s1",
+                "sinceSeq", -1,
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "subscribe",
+                "subscriptionId", "sub-stale",
+                "streamId", "s1",
+                "sinceSeq", 0,
+                "connectionId", "conn-old",
+                "epoch", 9)));
+        awaitUntil("three subscribe errors", () -> transport.countOfType("error") == 3);
+
+        assertThat(calls.get()).isZero();
+        assertThat(transport.sentOfType("error").stream()
+                .map(sent -> sent.frame().get("code")))
+                .containsExactly("E_VALIDATION", "E_VALIDATION", "E_CONFLICT");
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "subscribe",
+                "subscriptionId", "sub-valid",
+                "streamId", "s1",
+                "sinceSeq", 0,
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        awaitUntil("valid subscription invokes handler", () -> calls.get() == 1);
+    }
+
+    @Test
+    void closeCancelsEventReplay() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        AtomicReference<EventReplaySink> sinkRef = new AtomicReference<>();
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch finished = new CountDownLatch(1);
+        CountDownLatch neverCounted = new CountDownLatch(1);
+        AtomicReference<String> lateOutcome = new AtomicReference<>();
+        node = baseBuilder(transport)
+                .eventReplayHandler((request, sink) -> {
+                    sinkRef.set(sink);
+                    started.countDown();
+                    try {
+                        neverCounted.await(2, TimeUnit.SECONDS);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        lateOutcome.set(sendOutcome(sink,
+                                StreamEvent.of("late-close", "s1", 1, Map.of())));
+                        finished.countDown();
+                    }
+                })
+                .build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "subscribe",
+                "subscriptionId", "sub-close",
+                "streamId", "s1",
+                "sinceSeq", 0,
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        awaitLatch(started);
+
+        node.close();
+        awaitUntil("replay cancelled on close", () -> sinkRef.get().isCancelled());
+        awaitLatch(finished);
+
+        assertThat(lateOutcome.get()).isEqualTo("cancelled");
+        assertThat(transport.countOfType("event")).isZero();
+    }
+
+    @Test
+    void eventReplayHandlerExceptionDoesNotDisruptConnection() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        AtomicInteger calls = new AtomicInteger();
+        CountDownLatch failed = new CountDownLatch(1);
+        AtomicReference<EventReplaySink> failedSink = new AtomicReference<>();
+        AtomicReference<String> secondOutcome = new AtomicReference<>();
+        node = baseBuilder(transport)
+                .eventReplayHandler((request, sink) -> {
+                    if (calls.incrementAndGet() == 1) {
+                        failedSink.set(sink);
+                        failed.countDown();
+                        throw new IllegalStateException("replay failed");
+                    }
+                    secondOutcome.set(sendOutcome(sink,
+                            StreamEvent.of("after-error", "s1", 1, Map.of("ok", true))));
+                })
+                .build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "subscribe",
+                "subscriptionId", "sub-error",
+                "streamId", "s1",
+                "sinceSeq", 0,
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        awaitLatch(failed);
+        awaitUntil("sink cancelled after handler exception",
+                () -> failedSink.get().isCancelled());
+        assertThat(sendOutcome(failedSink.get(),
+                StreamEvent.of("late-error", "s1", 1, Map.of()))).isEqualTo("cancelled");
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "catalog.request",
+                "requestId", "req-1",
+                "sourceRef", "caller-api",
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        awaitUntil("catalog continues after handler error",
+                () -> transport.countOfType("catalog.response") == 1);
+        assertThat(node.isEstablished()).isTrue();
+        assertThat(transport.countOfType("error")).isZero();
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "subscribe",
+                "subscriptionId", "sub-after-error",
+                "streamId", "s1",
+                "sinceSeq", 0,
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        awaitUntil("second replay works after handler error",
+                () -> secondOutcome.get() != null && transport.countOfType("event") == 1);
+        assertThat(secondOutcome.get()).isEqualTo("sent");
+        assertThat(transport.sentOfType("event").get(0).frame())
+                .containsEntry("eventId", "after-error")
+                .containsEntry("connectionId", "conn-1");
+    }
+
+    @Test
+    void afterResultRunsAfterResultFrameForSuccessFailureAndOversizedReplies() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        AtomicInteger callbacks = new AtomicInteger();
+        node = baseBuilder(transport)
+                .commandHandler(request -> switch (request.commandId()) {
+                    case "cmd-ok" -> CommandReply.success(Map.of("ok", true))
+                            .withAfterResult(() -> {
+                                callbacks.incrementAndGet();
+                                node.publish(StreamEvent.of("after-ok", "s1", 1,
+                                        Map.of("after", "ok")));
+                            });
+                    case "cmd-fail" -> CommandReply.failure("E_TEST", "failed", false,
+                                    Map.of("accepted", false))
+                            .withAfterResult(() -> {
+                                callbacks.incrementAndGet();
+                                node.publish(StreamEvent.of("after-fail", "s2", 1,
+                                        Map.of("after", "fail")));
+                            });
+                    case "cmd-big" -> CommandReply.success(Map.of("blob",
+                                    "x".repeat(LatticeProtocol.MAX_FRAME_BYTES + 1024)))
+                            .withAfterResult(() -> {
+                                callbacks.incrementAndGet();
+                                node.publish(StreamEvent.of("after-big", "s3", 1,
+                                        Map.of("after", "big")));
+                            });
+                    default -> CommandReply.success();
+                })
+                .build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        for (String commandId : List.of("cmd-ok", "cmd-fail", "cmd-big")) {
+            transport.pushLatest(JsonSupport.write(mapOf(
+                    "v", 1,
+                    "type", "command",
+                    "commandId", commandId,
+                    "correlationId", "corr-" + commandId,
+                    "targetAgentId", "agent-1",
+                    "operation", "op",
+                    "args", Map.of(),
+                    "headers", Map.of(),
+                    "connectionId", "conn-1",
+                    "epoch", 1)));
+        }
+        awaitUntil("all results and callbacks sent", () -> callbacks.get() == 3
+                && transport.countOfType("result") == 3
+                && transport.countOfType("event") == 3);
+
+        List<FakeTransport.Sent> all = transport.sent;
+        for (String[] pair : List.of(
+                new String[]{"cmd-ok", "after-ok"},
+                new String[]{"cmd-fail", "after-fail"},
+                new String[]{"cmd-big", "after-big"})) {
+            int ackIndex = indexOfType(all, "ack", pair[0]);
+            int resultIndex = indexOfType(all, "result", pair[0]);
+            int eventIndex = indexOfEvent(all, pair[1]);
+            assertThat(ackIndex).isGreaterThanOrEqualTo(0);
+            assertThat(resultIndex).isGreaterThan(ackIndex);
+            assertThat(eventIndex).isGreaterThan(resultIndex);
+        }
+
+        Map<String, Object> okResult =
+                all.get(indexOfType(all, "result", "cmd-ok")).frame();
+        assertThat(okResult).containsEntry("result", Map.of("ok", true));
+        assertThat(okResult).doesNotContainKey("error");
+
+        Map<String, Object> failedResult =
+                all.get(indexOfType(all, "result", "cmd-fail")).frame();
+        assertThat(failedResult.get("error")).isEqualTo(Map.of(
+                "code", "E_TEST", "message", "failed", "retryable", false));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> failedPayload = (Map<String, Object>) failedResult.get("result");
+        assertThat(failedPayload).containsEntry("accepted", false);
+
+        Map<String, Object> bigResult =
+                all.get(indexOfType(all, "result", "cmd-big")).frame();
+        @SuppressWarnings("unchecked")
+        Map<String, Object> bigError = (Map<String, Object>) bigResult.get("error");
+        assertThat(bigError).containsEntry("code", "E_VALIDATION");
+        assertThat((String) bigError.get("message")).contains("exceeds max frame size");
+
+        List<Object> eventIds = transport.sentOfType("event").stream()
+                .map(sent -> sent.frame().get("eventId"))
+                .toList();
+        assertThat(eventIds).containsExactlyInAnyOrder(
+                "after-ok", "after-fail", "after-big");
+    }
+
+    @Test
+    void afterResultExceptionIsLoggedAndDoesNotBreakLaterCommands() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        AtomicInteger callbacks = new AtomicInteger();
+        node = baseBuilder(transport)
+                .commandHandler(request -> {
+                    if ("cmd-boom".equals(request.commandId())) {
+                        return CommandReply.success(Map.of("ok", true))
+                                .withAfterResult(() -> {
+                                    callbacks.incrementAndGet();
+                                    throw new IllegalStateException("afterResult boom");
+                                });
+                    }
+                    return CommandReply.success(Map.of("ok", true))
+                            .withAfterResult(() -> {
+                                callbacks.incrementAndGet();
+                                node.publish(StreamEvent.of("after-next", "s1", 1, Map.of()));
+                            });
+                })
+                .build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "command",
+                "commandId", "cmd-boom",
+                "correlationId", "corr-boom",
+                "targetAgentId", "agent-1",
+                "operation", "op",
+                "args", Map.of(),
+                "headers", Map.of(),
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        awaitUntil("first command result and callback",
+                () -> transport.countOfType("result") == 1 && callbacks.get() == 1);
+        assertThat(node.isEstablished()).isTrue();
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "command",
+                "commandId", "cmd-next",
+                "correlationId", "corr-next",
+                "targetAgentId", "agent-1",
+                "operation", "op",
+                "args", Map.of(),
+                "headers", Map.of(),
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        awaitUntil("later command result and event",
+                () -> transport.countOfType("result") == 2
+                        && transport.countOfType("event") == 1 && callbacks.get() == 2);
+
+        assertThat(node.isEstablished()).isTrue();
+        assertThat(transport.sentOfType("result"))
+                .extracting(sent -> sent.frame().get("commandId"))
+                .containsExactlyInAnyOrder("cmd-boom", "cmd-next");
+        assertThat(transport.sentOfType("event").get(0).frame())
+                .containsEntry("eventId", "after-next");
+    }
+
+    @Test
+    void commandHandlerFailureOrNullReplyHasNoAfterResultEffects() {
+        FakeTransport transport = new FakeTransport();
+        autoHello(transport, 60_000, 180_000);
+        node = baseBuilder(transport)
+                .commandHandler(request -> {
+                    if ("cmd-throw".equals(request.commandId())) {
+                        throw new IllegalStateException("handler boom");
+                    }
+                    return null;
+                })
+                .build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        for (String commandId : List.of("cmd-throw", "cmd-null")) {
+            transport.pushLatest(JsonSupport.write(mapOf(
+                    "v", 1,
+                    "type", "command",
+                    "commandId", commandId,
+                    "correlationId", "corr-" + commandId,
+                    "targetAgentId", "agent-1",
+                    "operation", "op",
+                    "args", Map.of(),
+                    "headers", Map.of(),
+                    "connectionId", "conn-1",
+                    "epoch", 1)));
+        }
+        awaitUntil("two internal failure results", () -> transport.countOfType("result") == 2);
+
+        assertThat(node.isEstablished()).isTrue();
+        assertThat(transport.countOfType("event")).isZero();
+        assertThat(transport.sentOfType("result"))
+                .allSatisfy(sent -> {
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> error =
+                            (Map<String, Object>) sent.frame().get("error");
+                    assertThat(error).containsEntry("code", "E_INTERNAL");
+                });
+    }
+
+    @Test
+    void afterResultRunsOnceWhenResultSendFails() {
+        FakeTransport transport = new FakeTransport();
+        AtomicInteger callbacks = new AtomicInteger();
+        transport.onSend = sent -> {
+            switch (sent.type()) {
+                case "hello" -> replyHelloAck(transport, sent, 60_000, 180_000);
+                case "result" -> throw new IllegalStateException("write failed");
+                default -> {
+                }
+            }
+        };
+        node = baseBuilder(transport)
+                .commandHandler(request -> CommandReply.success(Map.of("ok", true))
+                        .withAfterResult(() -> {
+                            callbacks.incrementAndGet();
+                            node.publish(StreamEvent.of("after-failed-send", "s1", 1, Map.of()));
+                        }))
+                .build();
+        node.start();
+        awaitUntil("node established", node::isEstablished);
+
+        transport.pushLatest(JsonSupport.write(mapOf(
+                "v", 1,
+                "type", "command",
+                "commandId", "cmd-1",
+                "correlationId", "corr-1",
+                "targetAgentId", "agent-1",
+                "operation", "op",
+                "args", Map.of(),
+                "headers", Map.of(),
+                "connectionId", "conn-1",
+                "epoch", 1)));
+        awaitUntil("callback ran after result send failure", () -> callbacks.get() == 1);
+        sleep(100);
+        assertThat(callbacks.get()).isEqualTo(1);
+        assertThat(transport.countOfType("result")).isEqualTo(1);
+    }
+
     private static LatticeNode.Builder baseBuilder(FakeTransport transport) {
         return LatticeNode.builder()
                 .gatewayUrl("ws://127.0.0.1:8080/ws/agent-gateway")
@@ -1399,6 +2192,46 @@ class LatticeNodeTest {
         return -1;
     }
 
+    private static int indexOfEvent(List<FakeTransport.Sent> sent, String eventId) {
+        for (int i = 0; i < sent.size(); i++) {
+            Map<String, Object> frame = sent.get(i).frame();
+            if ("event".equals(frame.get("type")) && eventId.equals(frame.get("eventId"))) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static String sendOutcome(EventReplaySink sink, StreamEvent event) {
+        try {
+            return sink.send(event) ? "sent" : "cancelled";
+        } catch (IllegalArgumentException invalid) {
+            return "invalid";
+        }
+    }
+
+    private static void awaitCancelled(EventReplaySink sink) {
+        while (!sink.isCancelled()) {
+            try {
+                Thread.sleep(5);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+    }
+
+    private static void awaitLatch(CountDownLatch latch) {
+        try {
+            if (!latch.await(4, TimeUnit.SECONDS)) {
+                throw new AssertionError("timed out waiting for latch");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(interrupted);
+        }
+    }
+
     private static Map<String, Object> mapOf(Object... keyValues) {
         Map<String, Object> map = new LinkedHashMap<>();
         for (int i = 0; i < keyValues.length; i += 2) {
@@ -1424,6 +2257,12 @@ class LatticeNodeTest {
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new AssertionError(interrupted);
+        }
+    }
+
+    private static final class UnserializablePayload {
+        public String getBoom() {
+            throw new IllegalStateException("unserializable payload");
         }
     }
 }

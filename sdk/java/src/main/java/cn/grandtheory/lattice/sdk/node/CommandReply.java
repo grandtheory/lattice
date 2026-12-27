@@ -3,6 +3,7 @@ package cn.grandtheory.lattice.sdk.node;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * Result returned by a {@link CommandHandler}. The result map is opaque to the
@@ -15,18 +16,20 @@ public final class CommandReply {
     private final String errorCode;
     private final String errorMessage;
     private final boolean retryable;
+    private final Runnable afterResult;
 
     private CommandReply(Map<String, Object> result, String errorCode, String errorMessage,
-                         boolean retryable) {
+                         boolean retryable, Runnable afterResult) {
         this.result = result == null
                 ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(result));
         this.errorCode = errorCode;
         this.errorMessage = errorMessage;
         this.retryable = retryable;
+        this.afterResult = afterResult;
     }
 
     public static CommandReply success(Map<String, Object> result) {
-        return new CommandReply(result, null, null, false);
+        return new CommandReply(result, null, null, false, null);
     }
 
     public static CommandReply success() {
@@ -41,7 +44,7 @@ public final class CommandReply {
         if (code == null || code.isBlank()) {
             throw new IllegalArgumentException("error code must not be blank");
         }
-        return new CommandReply(null, code, message == null ? code : message, retryable);
+        return new CommandReply(null, code, message == null ? code : message, retryable, null);
     }
 
     public static CommandReply failure(String code, String message, boolean retryable,
@@ -49,7 +52,21 @@ public final class CommandReply {
         if (code == null || code.isBlank()) {
             throw new IllegalArgumentException("error code must not be blank");
         }
-        return new CommandReply(result, code, message == null ? code : message, retryable);
+        return new CommandReply(result, code, message == null ? code : message, retryable, null);
+    }
+
+    /**
+     * Returns a copy of this reply with an action to run after the SDK attempts to send
+     * the {@code result} frame. The original reply is unchanged.
+     */
+    public CommandReply withAfterResult(Runnable action) {
+        Objects.requireNonNull(action, "action");
+        return new CommandReply(result, errorCode, errorMessage, retryable, action);
+    }
+
+    /** Action to run after the result frame send attempt, or {@code null} when unset. */
+    public Runnable afterResult() {
+        return afterResult;
     }
 
     public boolean failed() {

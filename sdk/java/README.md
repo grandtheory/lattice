@@ -1,4 +1,4 @@
-# Lattice Java SDK (v1.0.0)
+# Lattice Java SDK (v1.1.0)
 
 Java SDK for the Lattice Agent Network protocol. It provides two client modes over the
 same protocol version:
@@ -17,6 +17,10 @@ business concepts.
 | SDK | HTTP API | Gateway protocol | Catalog |
 | --- | --- | --- | --- |
 | 1.0.x | `/api/v1` | `v1` | `v1` |
+| 1.1.x | `/api/v1` | `v1` | `v1` |
+
+1.1.x is backward compatible with 1.0.x and adds application-managed subscribe replay
+and `CommandReply.withAfterResult`. No protocol or server changes are required.
 
 HTTP endpoints are prefixed with `/api/v1`. The Gateway WebSocket path
 (`/ws/agent-gateway`) is stable; versioning is negotiated inside the handshake:
@@ -45,7 +49,7 @@ mvn -B -ntp -f sdk/java/pom.xml package
 ```
 
 Published coordinates are `cn.grandtheory:lattice-sdk`. The version is
-currently `1.0.0-SNAPSHOT`; install locally with `mvn -f sdk/java/pom.xml install`.
+currently `1.1.0-SNAPSHOT`; install locally with `mvn -f sdk/java/pom.xml install`.
 
 ## Caller mode
 
@@ -93,7 +97,7 @@ try (EventSubscription subscription = client.streamEvents(
 
 `relatedAgents` resolves active `PEER` relations to descriptors via `GET /api/v1/agents/{id}`.
 Relation create/revoke and other `/api/v1/admin/**` operations are intentionally not
-part of SDK 1.0.0.
+part of the SDK (1.1.x).
 
 ## Node mode
 
@@ -125,6 +129,10 @@ LatticeNode node = LatticeNode.builder()
             Object text = request.args().get("text");
             return CommandReply.success(Map.of("echo", text));
         })
+        .eventReplayHandler((request, sink) -> {
+            // Optional 1.1.0 hook: load history from your own store and send via sink.
+            // Replaces the default in-memory buffer replay for this node.
+        })
         .build();
 
 node.start();
@@ -153,7 +161,7 @@ What `LatticeNode` handles:
   the error frame.
 - `catalog.request` → `catalog.response` (`catalogHandler` runs on a worker thread).
   Catalog envelope validation runs in both `PROTOCOL` and `STRICT` modes; invalid or
-  oversized catalogs return an `error` response (`E_VALIDATION`).
+  oversized catalogs return a `catalog.response` carrying `error` (`code = E_VALIDATION`).
 - `command` → `ack` then `result` (`commandHandler` failures become `error` +
   `result.error`; a missing handler replies `E_UNSUPPORTED`). Commands rejected by the
   node before handling are answered with `ack` `accepted: false` so the server fails
@@ -176,6 +184,11 @@ What `LatticeNode` handles:
   retrying forever.
   `publish` validates serializability and the 256 KiB frame limit immediately and throws
   `IllegalArgumentException` without buffering invalid events.
+- Application-managed subscribe replay via `eventReplayHandler(...)` (1.1.0): when set,
+  every validated `subscribe` frame calls the handler instead of replaying the in-memory
+  buffer. See the section below for the sink contract, cancellation, and threading.
+- Command `afterResult` callback via `CommandReply.withAfterResult(...)` (1.1.0): runs
+  after the SDK attempts to send the `result` frame. See the section below.
 - `command.request` invocation and completion via `command.accepted` / `command.result`.
   Local `invokeTimeout` defaults to 60s, while the server default
   `lattice.command-timeout-ms` is 30s when no `deadlineAt` is supplied; server-side
@@ -193,6 +206,87 @@ What `LatticeNode` handles:
   serialized `command.request` (including 1 KiB relay headroom) and returns a failed
   future with `IllegalArgumentException` when the arguments are too large or not
   serializable.
+
+### Application-managed subscribe replay (1.1.0)
+
+`LatticeNode.Builder.eventReplayHandler(EventReplayHandler)` installs an optional
+`(SubscribeRequest, EventReplaySink) -> void` callback. When present it **replaces** the
+default in-memory buffer replay; when absent (or set to `null`) behavior is identical to
+1.0.x.
+
+```java
+node = LatticeNode.builder()
+        .gatewayUrl("wss://lattice.example.com/ws/agent-gateway")
+        .credential(CredentialProvider.fromEnvironment("LATTICE_INSTANCE_TOKEN"))
+        .profile(profile)
+        .eventReplayHandler((request, sink) -> {
+            // request.subscriptionId(), streamId(), sinceSeq(), connectionId(), epoch(), raw()
+            for (StoredEvent row : store.loadAfter(request.streamId(), request.sinceSeq())) {
+                if (sink.isCancelled()) {
+                    return;
+                }
+                StreamEvent event = row.toStreamEvent();
+                if (!sink.send(event)) {
+                    return; // cancelled or connection/epoch is no longer current
+                }
+            }
+        })
+        .build();
+```
+
+Contract:
+
+- `SubscribeRequest` is validated before the handler is called (`subscriptionId`,
+  `streamId`, `connectionId` non-blank; `sinceSeq >= 0`; `epoch >= 1`; `raw` is a deeply
+  unmodifiable copy of the frame including nested maps/lists). Invalid frames still
+  receive the normal `error` reply and do not call the handler.
+- The handler runs on a virtual worker thread, not the Gateway read loop. Runtime
+  exceptions are logged with agent/stream/subscription identifiers and exception class
+  only; they do not close the connection or block later subscriptions.
+- The sink is scoped to the handler invocation. When the handler returns or throws, the
+  sink is cancelled (`isCancelled()` becomes `true` and `send` returns `false`); do not
+  retain or use it asynchronously.
+- While active, `EventReplaySink.send(StreamEvent)` writes an `event` frame using the
+  subscription's `connectionId` and `epoch`. The event must have the same `streamId`, a
+  sequence greater than the request's `sinceSeq` and strictly increasing within that sink,
+  be serializable, and fit the 256 KiB Gateway frame limit; otherwise `send` throws
+  `IllegalArgumentException` without writing a frame. A null event also throws
+  `IllegalArgumentException` while the sink is active.
+- `send` returns `false` without writing when the replay is cancelled or its connection/
+  epoch is no longer current; cancellation is checked before event validation.
+  `isCancelled()` becomes `true` on `unsubscribe`, a same-`subscriptionId` replacement,
+  disconnect/reconnect, fatal close, node close, or handler return/throw. Handlers should
+  poll `isCancelled()` in loops and return promptly.
+- Replayed events are **not** added to the SDK's `publish` buffer, pending resend set, or
+  dedup window. The application owns persistence and the replay cursor; after reconnect
+  the Gateway sends a new `subscribe` and the handler replays from its cursor again.
+- Replayed events are validated against their actual `connectionId`/`epoch` frame size
+  and fit the 256 KiB Gateway frame limit; they share the write lock with live frames.
+  Ordering between historical replay and new `publish` events is the application's
+  responsibility.
+
+### Running work after a command result (1.1.0)
+
+`CommandReply.withAfterResult(Runnable)` returns an immutable copy whose action runs once
+on the command worker thread after the SDK attempts to send the `result` frame:
+
+```java
+return CommandReply.success(Map.of("accepted", true))
+        .withAfterResult(() -> node.publish(
+                StreamEvent.of("evt-started", "session-1", nextSeq, Map.of("stage", "started"))));
+```
+
+- Ordering within one command is `ack` → `result` → `afterResult`. Events published by
+  the callback therefore follow the result frame.
+- The callback runs after the result send attempt for success, failure, and oversized
+  results (which are replaced by an `E_VALIDATION` failure reply while keeping the
+  original callback), and also when the result frame could not be written because the
+  connection dropped.
+- A runtime exception thrown by the callback is logged and does not affect the worker or
+  connection. Handlers that throw or return `null` (which produces an internal failure
+  reply) have no callback.
+- `withAfterResult` does not mutate the original `CommandReply`; `afterResult()` returns
+  `null` when unset.
 
 ## L0/L1 profile and L2 catalog validation
 
@@ -269,8 +363,11 @@ open failures are thrown from `streamEvents(...)`. The client `requestTimeout` (
 30s) bounds normal HTTP requests and the wait for SSE response headers; it does not
 close an established SSE stream.
 
-## Out of scope for 1.0.0
+## Out of scope for 1.1.0
 
+- Persisted event storage or database replay inside the SDK (provided by applications
+  through `EventReplayHandler`)
+- Event acknowledgment or raw subscription lifecycle callbacks beyond the replay sink
 - Other language SDKs
 - MCP / CLI adapters on top of the SDK
 - Relation create/revoke, edge discovery, approval workflows (phase one topology is
